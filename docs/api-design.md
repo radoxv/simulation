@@ -59,9 +59,9 @@ contracts, policies, ownership, and evolution.
 
 ## 3. Disjoint Error Code Ranges (`240000..244999`)
 
-- `simulation`: `240000..240999` (`240001..240022`)
-- `simulation.engine`: `241000..241999` (`241001..241019`)
-- `simulation.robotics_sim`: `242000..242999` (`242001..242017`)
+- `simulation`: `240000..240999` (`240001..240025`)
+- `simulation.engine`: `241000..241999` (`241001..241020`)
+- `simulation.robotics_sim`: `242000..242999` (`242001..242018`)
 - Reserved headroom: `243000..244999`
 
 All errors are constructed via `base.errors.new_literal(code, category, msg)`

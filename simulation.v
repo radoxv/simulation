@@ -8,7 +8,7 @@ module simulation
 import base.clock
 import base.context as bctx
 import base.errors
-import memory as _
+import memory
 import time
 
 // version matches v.mod.
@@ -60,15 +60,23 @@ pub:
 	wall_skew_policy WallSkewPolicy
 }
 
-// validate verifies that c has a valid civil initial_wall (year 0000..9999),
+fn is_civil_year_in_bounds(utc_sec i64, offset_minutes int) bool {
+	off_s := i64(offset_minutes) * 60
+	if (off_s > 0 && utc_sec > max_i64 - off_s) || (off_s < 0 && utc_sec < min_i64 - off_s) {
+		return false
+	}
+	local_sec := utc_sec + off_s
+	return local_sec >= -62167219200 && local_sec <= 253402300799
+}
+
+// validate verifies that c has a valid civil initial_wall (local year 0000..9999),
 // 0 < max_advance_ns <= max_i64, and an explicit non-unset wall_skew_policy.
 pub fn (c VirtualClockConfig) validate() ! {
 	if !c.initial_wall.is_valid() || c.max_advance_ns == 0 || c.max_advance_ns > u64(max_i64)
 		|| c.wall_skew_policy == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid virtual clock config')
 	}
-	sec := c.initial_wall.unix_seconds()
-	if sec < -62167219200 || sec > 253402300799 {
+	if !is_civil_year_in_bounds(c.initial_wall.unix_seconds(), c.initial_wall.offset_minutes()) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'initial_wall civil year out of 0000..9999')
 	}
 }
@@ -89,7 +97,13 @@ mut:
 // new_virtual_clock constructs a validated VirtualClock backed by base.clock.ManualClock.
 pub fn new_virtual_clock(cfg VirtualClockConfig) !VirtualClock {
 	cfg.validate()!
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	inner := clock.new_manual_clock(cfg.initial_wall, cfg.initial_mono_ns)!
+	return VirtualClock{
+		cfg:         cfg
+		initialized: true
+		inner:       inner
+		adv_count:   0
+	}
 }
 
 // is_initialized reports whether c was constructed by new_virtual_clock and not destroyed.
@@ -110,7 +124,7 @@ pub fn (c &VirtualClock) wall_now() !clock.Timestamp {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
 	}
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	return c.inner.now()
 }
 
 // monotonic_now returns the current virtual monotonic Instant bound to c.domain_id().
@@ -118,7 +132,7 @@ pub fn (c &VirtualClock) monotonic_now() !clock.Instant {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
 	}
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	return c.inner.monotonic_now()
 }
 
 // monotonic_source returns a borrowed zero-allocation bctx.MonotonicClockRef bound to c.
@@ -127,7 +141,7 @@ pub fn (c &VirtualClock) monotonic_source() !bctx.MonotonicClockRef {
 	if !c.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
 	}
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	return c.inner.monotonic_source()
 }
 
 // domain_id returns the unique clock domain identifier (0 if uninitialized).
@@ -147,15 +161,57 @@ pub fn (c &VirtualClock) advances() u64 {
 // Rejects negative delta (err_negative_advance), delta > max_advance_ns (err_limit_exceeded),
 // and overflow (err_overflow) atomically without mutating either clock.
 pub fn (mut c VirtualClock) advance(delta time.Duration) !u64 {
-	_ = delta
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	if !c.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
+	}
+	if i64(delta) < 0 {
+		return errors.new_literal(err_negative_advance, .invalid_input, 'negative virtual clock advance')
+	}
+	d_ns := u64(delta)
+	if d_ns > c.cfg.max_advance_ns {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'virtual clock advance exceeds max_advance_ns')
+	}
+	now := c.inner.monotonic_now_ns()
+	_ = memory.checked_add_u64(now, d_ns) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'monotonic clock overflow')
+	}
+	w := c.inner.now()!
+	add_sec := i64(delta) / 1_000_000_000
+	add_nsec := int(i64(delta) % 1_000_000_000)
+	mut new_nsec := w.nanoseconds() + add_nsec
+	mut carry := i64(0)
+	if new_nsec >= 1_000_000_000 {
+		new_nsec -= 1_000_000_000
+		carry = 1
+	}
+	if add_sec > max_i64 - carry {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall clock overflow')
+	}
+	total_add_sec := add_sec + carry
+	w_sec := w.unix_seconds()
+	if w_sec > max_i64 - total_add_sec {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall clock overflow')
+	}
+	new_sec := w_sec + total_add_sec
+	if !is_civil_year_in_bounds(new_sec, w.offset_minutes()) {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall clock civil year out of 0000..9999')
+	}
+	c.inner.advance(delta)!
+	c.adv_count++
+	return c.inner.monotonic_now_ns()
 }
 
 // advance_ns moves both monotonic and wall time forward by delta_ns nanoseconds and returns now_ns().
 // Rejects delta_ns > max_advance_ns (err_limit_exceeded) and overflow (err_overflow) atomically.
 pub fn (mut c VirtualClock) advance_ns(delta_ns u64) !u64 {
-	_ = delta_ns
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	if !c.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
+	}
+	if delta_ns > c.cfg.max_advance_ns {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'virtual clock advance_ns exceeds max_advance_ns')
+	}
+	return c.advance(time.Duration(i64(delta_ns)))
 }
 
 // advance_to_ns moves virtual time forward to target_ns and returns target_ns.
@@ -163,16 +219,54 @@ pub fn (mut c VirtualClock) advance_ns(delta_ns u64) !u64 {
 // Rejects target_ns < now_ns() with err_past_timestamp and jumps > max_advance_ns
 // with err_limit_exceeded atomically.
 pub fn (mut c VirtualClock) advance_to_ns(target_ns u64) !u64 {
-	_ = target_ns
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	if !c.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
+	}
+	now := c.inner.monotonic_now_ns()
+	if target_ns < now {
+		return errors.new_literal(err_past_timestamp, .invalid_input, 'target_ns is in the past')
+	}
+	if target_ns == now {
+		return now
+	}
+	return c.advance_ns(target_ns - now)
 }
 
 // apply_wall_skew shifts civil wall time by delta_ns (positive or negative, excluding min_i64)
 // without altering monotonic now_ns(). Fails closed with err_wall_skew_forbidden (.conflict)
 // when wall_skew_policy != .allow_wall_jumps, and err_overflow on civil year/range overflow.
 pub fn (mut c VirtualClock) apply_wall_skew(delta_ns i64) ! {
-	_ = delta_ns
-	return errors.new_literal(err_uninitialized, .invalid_input, 'interface stub')
+	if !c.initialized {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized virtual clock')
+	}
+	if c.cfg.wall_skew_policy != .allow_wall_jumps {
+		return errors.new_literal(err_wall_skew_forbidden, .conflict, 'wall skew forbidden by policy')
+	}
+	if delta_ns == min_i64 {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall skew min_i64 overflow')
+	}
+	w := c.inner.now()!
+	mut d_sec := delta_ns / 1_000_000_000
+	d_nsec := int(delta_ns % 1_000_000_000)
+	mut new_nsec := w.nanoseconds() + d_nsec
+	if new_nsec >= 1_000_000_000 {
+		new_nsec -= 1_000_000_000
+		d_sec++
+	} else if new_nsec < 0 {
+		new_nsec += 1_000_000_000
+		d_sec--
+	}
+	w_sec := w.unix_seconds()
+	if (d_sec > 0 && w_sec > max_i64 - d_sec) || (d_sec < 0 && w_sec < min_i64 - d_sec) {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall skew overflow')
+	}
+	new_sec := w_sec + d_sec
+	if !is_civil_year_in_bounds(new_sec, w.offset_minutes()) {
+		return errors.new_literal(err_overflow, .invalid_input, 'wall skew civil year out of 0000..9999')
+	}
+	new_ts := clock.new_timestamp(new_sec, new_nsec, w.offset_minutes(), w.offset_kind(),
+		w.frac_digits(), .manual)!
+	c.inner.set_wall(new_ts)!
 }
 
 // destroy releases the underlying ManualClock idempotently under -gc none.

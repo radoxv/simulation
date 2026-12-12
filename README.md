@@ -33,9 +33,9 @@ ODE and symplectic integrators, and robotics simulator receipts for **V**.
   `AdapterMode`, `SafetyPolicy`, `LivenessPolicy`, `TieBreakPolicy`,
   `IntegratorMethod`, `ContactModelKind`, `ActuationModelKind`,
   `SensorNoiseKind`, `InputMode`, `TraceCaptureMode`).
-- **Dual memory mode (GC default & `-gc none`):** engineered for **0 leaks**
-  under GCC ASan/LSan/UBSan (`make lsan`) and **0 static diagnostics** under
-  `vlint` (`make lint`).
+- **Dual memory mode (GC default & `-gc none`):** verified locally with
+  **0 leaks** under GCC ASan/LSan/UBSan (`make lsan`) and **0 static
+  diagnostics** under `vlint` (`make lint`).
 - **Strictly acyclic Phase-07 DAG:** depends exclusively on the allow-listed
   upstream stack:
   [`radoxv/base`](https://github.com/radoxv/base),
