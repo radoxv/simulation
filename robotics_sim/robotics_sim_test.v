@@ -768,3 +768,81 @@ fn test_full_trajectory_mid_loop_failure_provider_name_bounds_and_gap_replay_mis
 		errors.destroy_error(err)
 	}
 }
+
+fn test_per_step_trajectory_varying_controls_and_run() ! {
+	init := [0.0, 0.0]
+	ctrls := [1.0, 5.0, -3.0]
+	const_ctrl := [1.0]
+	defer {
+		unsafe {
+			init.free()
+			ctrls.free()
+			const_ctrl.free()
+		}
+	}
+	mut sc_traj := new_scenario(ScenarioConfig{
+		scenario_id:     'traj-varying'
+		model_name:      'point_mass_1d'
+		model_version:   '0.1.0'
+		seed:            1
+		rng_algorithm:   .pcg32_v1
+		dt:              units.new_quantity(0.02, units.unit_second())!
+		step_count:      3
+		initial_state:   init
+		control_dim:     1
+		input_mode:      .per_step_trajectory
+		control_inputs:  ctrls
+		sim_to_real_gap: valid_gap(0.05)
+	})!
+	defer { sc_traj.destroy() }
+	mut sc_const := new_scenario(ScenarioConfig{
+		scenario_id:     'traj-const'
+		model_name:      'point_mass_1d'
+		model_version:   '0.1.0'
+		seed:            1
+		rng_algorithm:   .pcg32_v1
+		dt:              units.new_quantity(0.02, units.unit_second())!
+		step_count:      3
+		initial_state:   init
+		control_dim:     1
+		input_mode:      .constant_per_step
+		control_inputs:  const_ctrl
+		sim_to_real_gap: valid_gap(0.05)
+	})!
+	defer { sc_const.destroy() }
+
+	mut dst := [0.0]
+	defer { unsafe { dst.free() } }
+	_ = sc_traj.copy_control_for_step_into(0, mut dst)!
+	assert dst[0] == 1.0
+	_ = sc_traj.copy_control_for_step_into(1, mut dst)!
+	assert dst[0] == 5.0
+	_ = sc_traj.copy_control_for_step_into(2, mut dst)!
+	assert dst[0] == -3.0
+
+	mut pm := new_point_mass_provider(PointMassConfig{
+		mass_kg:   units.new_quantity(1.0, units.unit_kilogram())!
+		stiffness: 0.0
+		damping:   0.0
+		max_dt_s:  0.05
+		method:    .rk4
+	})!
+	defer { pm.destroy() }
+	mut ctx := bctx.background()
+	defer { ctx.destroy() }
+	opts := RunOptions{
+		max_steps:      10
+		max_state_dim:  4
+		max_state_norm: 100.0
+		trace_mode:     .final_only
+	}
+	pref := pm.as_provider_ref()!
+	mut r_traj := run_scenario(mut ctx, pref, &sc_traj, opts)!
+	defer { r_traj.destroy() }
+	mut r_const := run_scenario(mut ctx, pref, &sc_const, opts)!
+	defer { r_const.destroy() }
+	// With m=1, k=0, c=0, dt=0.02: v_const = 3*0.02 = 0.06, v_traj = (1+5-3)*0.02 = 0.06,
+	// while positions differ because step 1 force is 5 vs 1!
+	assert math.abs(r_traj.final_state_view()[1] - 0.06) < 1e-12
+	assert r_traj.final_state_view()[0] > r_const.final_state_view()[0] + 1e-4
+}

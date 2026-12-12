@@ -602,3 +602,69 @@ fn test_des_traced_past_timestamp_step_deadline_deferred_destroy_and_rk4_subnorm
 	expected := math.ldexp(1.0, -1022)
 	assert out[0] > 0.0 && math.abs(out[0] - expected) <= expected * 1e-12
 }
+
+fn unit_spring_accel(_ f64, q []f64, mut a []f64, _ voidptr) ! {
+	a[0] = -q[0]
+}
+
+fn test_symplectic_euler_hamiltonian_overlap_and_step_quantity_valid() ! {
+	// 1. Symplectic Euler updates v_next = v + dt*a(q), then q_next = q + dt*v_next (distinct from explicit Euler!).
+	mut ig_se := new_integrator(IntegratorConfig{
+		method:         .symplectic_euler
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         0.5
+		max_state_norm: 100.0
+	})!
+	defer { ig_se.destroy() }
+	st := [1.0, 0.0]
+	mut dst := [0.0, 0.0]
+	defer {
+		unsafe {
+			st.free()
+			dst.free()
+		}
+	}
+	diag := ig_se.step_hamiltonian_into(st, 0.0, 0.1, mut dst, unit_spring_accel, unsafe { nil })!
+	assert diag.evals_count == 1
+	// v_next = 0 + 0.1 * (-1) = -0.1; q_next = 1.0 + 0.1 * (-0.1) = 0.99 (explicit Euler would give 1.0!).
+	assert math.abs(dst[1] - (-0.1)) < 1e-12
+	assert math.abs(dst[0] - 0.99) < 1e-12
+
+	// Overlap denied on step_hamiltonian_into under .forbid_overlap.
+	mut aliased := [1.0, 0.0]
+	defer { unsafe { aliased.free() } }
+	if _ := ig_se.step_hamiltonian_into(aliased, 0.0, 0.1, mut aliased, unit_spring_accel,
+		unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overlap_denied
+		errors.destroy_error(err)
+	}
+	assert aliased[0] == 1.0 && aliased[1] == 0.0
+
+	// 2. Valid step_quantity_into with SI millisecond quantities (t=0ms, dt=100ms = 0.1s).
+	mut ig_eu := new_integrator(IntegratorConfig{
+		method:         .euler
+		dim:            1
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         0.5
+		max_state_norm: 100.0
+	})!
+	defer { ig_eu.destroy() }
+	y0 := [1.0]
+	mut y1 := [0.0]
+	defer {
+		unsafe {
+			y0.free()
+			y1.free()
+		}
+	}
+	t_q := units.new_quantity(0.0, units.unit_millisecond())!
+	dt_q := units.new_quantity(100.0, units.unit_millisecond())!
+	qdiag := ig_eu.step_quantity_into(y0, t_q, dt_q, mut y1, decay_deriv, unsafe { nil })!
+	assert math.abs(qdiag.next_t - 0.1) < 1e-12
+	assert math.abs(y1[0] - 0.9) < 1e-12
+}

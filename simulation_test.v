@@ -1447,3 +1447,208 @@ fn test_wall_skew_full_trace_rollback_and_decoded_trace_append_and_cursor_clear(
 	}
 	assert dec.len() == 2
 }
+
+fn stop_early_step_fn(mut sim simulation.Sim, step u64, _ voidptr) !simulation.StepControl {
+	_ = sim
+	if step == 1 {
+		return .stop_reached
+	}
+	return .continue_sim
+}
+
+fn always_false_liveness(_ &simulation.Sim, _ voidptr) bool {
+	return false
+}
+
+fn continue_step_fn(mut sim simulation.Sim, _ u64, _ voidptr) !simulation.StepControl {
+	_ = sim
+	return .continue_sim
+}
+
+fn test_disk_read_faults_dirty_partial_overlay_header_div_and_run_ceiling() {
+	mut disk := simulation.new_sim_disk(simulation.DiskConfig{
+		sector_size:        64
+		sector_count:       2
+		max_pending_writes: 2
+		crash_policy:       .drop_all_unflushed
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { disk.destroy() }
+
+	mut frng := unsafe { &random.Rng(vcalloc(int(sizeof(random.Rng)))) }
+	if frng == unsafe { nil } {
+		assert false
+		return
+	}
+	defer { unsafe { free(frng) } }
+	unsafe {
+		*frng = random.seeded(random.seed_from_u64(31), .pcg32_v1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	mut fi := simulation.new_fault_injector(simulation.FaultInjectorConfig{
+		max_rules:         8
+		max_custom_points: 0
+		max_tag_bytes:     16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { fi.destroy() }
+	mut tr := make_test_trace(31, 'disk-read', 32, 64)
+	defer { tr.destroy() }
+
+	s11 := []u8{len: 64, init: u8(0x11)}
+	s22 := []u8{len: 64, init: u8(0x22)}
+	s33 := []u8{len: 64, init: u8(0x33)}
+	mut rbuf := []u8{len: 64, init: u8(0xee)}
+	defer {
+		unsafe {
+			s11.free()
+			s22.free()
+			s33.free()
+			rbuf.free()
+		}
+	}
+	// Durable 0x11 -> dirty pending 0x22 -> .partial_write 16B of 0x33 must overlay onto pending 0x22!
+	_ = disk.write_sector(0, s11, 10, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = disk.fsync(20, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = disk.write_sector(0, s22, 30, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	fi.inject(simulation.FaultRule{
+		rule_id:         1
+		point:           .disk_write
+		kind:            .partial_write
+		schedule:        .nth_hit
+		trigger_hit:     1
+		partial_bytes:   16
+		max_activations: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	w_part := disk.write_sector(0, s33, 40, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert w_part == 16 && disk.dirty_count() == 1
+
+	// .disk_read .fail_error leaves rbuf sentinel untouched and increments io_faults.
+	fi.clear()
+	fi.inject(simulation.FaultRule{
+		rule_id:         2
+		point:           .disk_read
+		kind:            .fail_error
+		schedule:        .nth_hit
+		trigger_hit:     1
+		max_activations: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _ := disk.read_sector_into(0, 50, mut rbuf, mut frng, mut fi, mut tr) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_disk_io_fault
+		errors.destroy_error(err)
+	}
+	assert rbuf[0] == 0xee && disk.stats().io_faults == 1
+
+	// Clean read sees 16B of 0x33 + 48B of pending 0x22 (NOT durable 0x11!).
+	_ = disk.read_sector_into(0, 60, mut rbuf, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rbuf[0] == 0x33 && rbuf[15] == 0x33 && rbuf[16] == 0x22 && rbuf[63] == 0x22
+
+	// .disk_read .corrupt_byte flips bit 0 of byte 0 without modifying disk storage.
+	fi.clear()
+	fi.inject(simulation.FaultRule{
+		rule_id:         3
+		point:           .disk_read
+		kind:            .corrupt_byte
+		schedule:        .nth_hit
+		trigger_hit:     1
+		max_activations: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = disk.read_sector_into(0, 70, mut rbuf, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rbuf[0] == (0x33 ^ 0x01)
+
+	// Trace header seed mismatch reports first_divergence_index == -2.
+	mut t_a := make_test_trace(10, 'same', 4, 32)
+	mut t_b := make_test_trace(20, 'same', 4, 32)
+	defer {
+		t_a.destroy()
+		t_b.destroy()
+	}
+	hrep := t_a.verify_replay(&t_b, .exact_strict) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !hrep.matched && hrep.first_divergence_index == -2
+
+	// Sim.run: .stop_reached with unmet liveness returns err_liveness_timeout, and ceiling is never overshot!
+	mut s := simulation.new_sim(make_base_sim_config(42, .disabled, .disabled)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { s.destroy() }
+	mut ctx := bctx.background()
+	if _ := s.run(mut ctx, simulation.SimRunOptions{
+		max_steps:           10
+		max_virtual_time_ns: 100
+		step_advance_ns:     30
+		safety_policy:       .none
+		liveness_policy:     .require_before_end
+	}, stop_early_step_fn, unsafe { nil }, always_false_liveness, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_liveness_timeout
+		errors.destroy_error(err)
+	}
+
+	// From now=60 with max=100 and step=30, only one more step (to 90) fits; next step (120 > 100) must NOT run!
+	crep := s.run(mut ctx, simulation.SimRunOptions{
+		max_steps:           10
+		max_virtual_time_ns: 100
+		step_advance_ns:     30
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, continue_step_fn, unsafe { nil }, unsafe { nil }, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert crep.steps_executed == 1 && crep.final_time_ns == 90
+}
