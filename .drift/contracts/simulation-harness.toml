@@ -124,3 +124,9 @@ then.category = "unavailable"
 then.category_secondary = "invalid_input"
 then.int_output = 240001
 then.int_secondary = 240002
+
+[approval]
+behavior_ref = "dr2b:01aae4a3e0d9"
+assurance_ref = "dr2a:8327c54e025d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:42:28Z

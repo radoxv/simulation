@@ -113,3 +113,9 @@ then.error_code = "242004"
 then.category = "invalid_input"
 then.int_output = 242001
 then.int_secondary = 242002
+
+[approval]
+behavior_ref = "dr2b:2185aeffbd28"
+assurance_ref = "dr2a:a1d85e294cd4"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:42:28Z

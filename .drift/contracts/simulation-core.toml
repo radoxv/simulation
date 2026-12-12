@@ -130,3 +130,9 @@ then.ok = true
 then.error_code = ""
 then.text_output = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:a840ad90daa2"
+assurance_ref = "dr2a:385b6d0ded10"
+by = "Lukasz Radkiewicz"
+at = 2026-12-12T15:42:28Z
