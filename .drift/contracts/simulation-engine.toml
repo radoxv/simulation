@@ -1,0 +1,120 @@
+drift = "0.3"
+id = "simulation-engine"
+intent = "Verify discrete-event Simulation deterministic tie-break ordering, generational cancel and tombstone compaction, monotonic advance and past-time rejection, SI-unit scheduling with state.Revision tracking, atomic context cancellation, RK4 4th-order convergence, Velocity Verlet symplectic energy preservation and time-reversibility, error-atomic NaN/stability rejection, and fail-closed zero-value rejection in simulation.engine."
+
+[use]
+profile = "simulation-api@1"
+
+[scope]
+surface = "simulation.engine"
+writes = []
+reads = []
+indirect = ["simulation.v", "trace.v", "sha256.v"]
+
+[bind]
+code = ["engine/engine.v", "engine/integrator.v"]
+
+[cases.engine-des-stable-tie-break-priority-and-fifo]
+at = ["unit"]
+writes = []
+when.operation = "des_tie_break"
+when.int_input = 100
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.items = ["p1-s2", "p2-s1", "p2-s3"]
+then.bool_output = true
+
+[cases.engine-des-cancel-and-capacity-compaction]
+at = ["unit"]
+writes = []
+when.operation = "des_cancel_compaction"
+when.int_limit = 4
+when.int_arg = 20
+then.ok = false
+then.error_code = "241006"
+then.category = "invalid_input"
+then.int_output = 4
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.engine-des-monotonic-advance-and-past-time-rejected]
+at = ["unit"]
+writes = []
+when.operation = "des_monotonic_advance"
+when.int_input = 500
+when.int_limit = 2
+then.ok = false
+then.error_code = "241003"
+then.category = "invalid_input"
+then.int_output = 2
+then.int_secondary = 500
+then.bool_output = true
+
+[cases.engine-des-model-self-schedule-and-units]
+at = ["unit"]
+writes = []
+when.operation = "des_self_schedule_units"
+when.int_input = 4
+then.ok = false
+then.error_code = "241013"
+then.category = "invalid_input"
+then.int_output = 4
+then.int_secondary = 4
+then.bool_output = true
+
+[cases.engine-des-context-cancellation-atomic]
+at = ["unit"]
+writes = []
+when.operation = "des_context_cancel"
+then.ok = false
+then.error_code = "241015"
+then.category = "canceled"
+then.int_output = 0
+then.int_secondary = 1
+
+[cases.engine-integrator-rk4-fourth-order-convergence]
+at = ["unit"]
+writes = []
+when.operation = "integrator_rk4_convergence"
+when.int_input = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 16
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.engine-integrator-velocity-verlet-symplectic-energy-and-reversibility]
+at = ["unit"]
+writes = []
+when.operation = "integrator_verlet_symplectic"
+when.int_input = 2000
+then.ok = true
+then.error_code = ""
+then.int_output = 2000
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.engine-integrator-nan-inf-and-stability-atomic]
+at = ["unit"]
+writes = []
+when.operation = "integrator_nan_stability_atomic"
+then.ok = false
+then.error_code = "241009"
+then.category = "invalid_input"
+then.category_secondary = "conflict"
+then.int_output = 241014
+then.int_secondary = 241011
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.engine-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "engine_zero_and_unset"
+then.ok = false
+then.error_code = "241002"
+then.category = "invalid_input"
+then.int_output = 241001
+then.int_secondary = 241002

@@ -1,0 +1,132 @@
+drift = "0.3"
+id = "simulation-core"
+intent = "Verify monotonic VirtualClock bounds and wall-skew isolation, declared-point-only FaultInjector determinism and schedule limits, binary CRC32C/SHA-256 Trace round-trip and tamper rejection, nondeterministic-input TraceReplayCursor verification, NIST SHA-256 vectors, and fail-closed zero-value and unset-policy rejection in simulation."
+
+[use]
+profile = "simulation-api@1"
+
+[scope]
+surface = "simulation.core"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["simulation.v", "fault.v", "trace.v", "sha256.v"]
+
+[cases.sim-virtual-clock-monotonic-and-bounds]
+at = ["unit"]
+writes = []
+when.operation = "vclock_monotonic_bounds"
+when.int_input = 1000
+when.int_arg = 500
+when.int_limit = 1000
+then.ok = false
+then.error_code = "240004"
+then.category = "invalid_input"
+then.int_output = 2500
+then.int_secondary = 240003
+then.int_tertiary = 240006
+then.bool_output = true
+
+[cases.sim-virtual-clock-wall-skew-policy]
+at = ["unit"]
+writes = []
+when.operation = "vclock_wall_skew"
+when.int_input = 5000
+when.int_arg = -2000000000
+then.ok = true
+then.error_code = ""
+then.category_secondary = "conflict"
+then.int_output = 5000
+then.int_secondary = 240024
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.sim-fault-injector-declared-points-only]
+at = ["unit"]
+writes = []
+when.operation = "fault_declared_points"
+when.text_arg = "custom_rpc"
+when.text_extra = "undeclared_hook"
+then.ok = false
+then.error_code = "240008"
+then.category = "invalid_input"
+then.category_secondary = "invalid_input"
+then.int_output = 240009
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.sim-fault-injector-deterministic-schedules]
+at = ["unit"]
+writes = []
+when.operation = "fault_schedules"
+when.int_input = 42
+when.int_arg = 2
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 1
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.sim-trace-roundtrip-and-tamper-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "trace_roundtrip_tamper"
+when.text_arg = "build-0.1.0"
+when.int_input = 99
+then.ok = false
+then.error_code = "240010"
+then.category = "corrupt"
+then.int_output = 3
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.sim-trace-monotonic-time-and-replay-divergence]
+at = ["unit"]
+writes = []
+when.operation = "trace_monotonic_and_divergence"
+when.text_arg = "build-a"
+when.text_extra = "build-b"
+then.ok = false
+then.error_code = "240004"
+then.category = "invalid_input"
+then.int_output = 1
+then.bool_output = false
+then.bool_secondary = true
+
+[cases.sim-trace-nondet-input-replay-cursor]
+at = ["unit"]
+writes = []
+when.operation = "trace_nondet_cursor"
+when.int_input = 7
+when.int_arg = 11
+then.ok = false
+then.error_code = "240011"
+then.category = "conflict"
+then.int_output = 2
+then.bool_output = true
+
+[cases.sim-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "core_zero_and_unset"
+then.ok = false
+then.error_code = "240002"
+then.category = "invalid_input"
+then.int_output = 240001
+then.int_secondary = 240002
+
+[cases.sim-sha256-nist-reference-vectors]
+at = ["unit"]
+writes = []
+when.operation = "sha256_nist_vectors"
+when.text_arg = "abc"
+then.ok = true
+then.error_code = ""
+then.text_output = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+then.bool_output = true

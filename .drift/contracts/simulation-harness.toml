@@ -1,0 +1,126 @@
+drift = "0.3"
+id = "simulation-harness"
+intent = "Verify bounded SimNet deterministic delivery ordering, symmetric network partitions, and fault injection; SimDisk separation of buffered writes from fsync durable state and deterministic crash tearing; and Sim harness deterministic run/replay, safety invariant enforcement, liveness timeout checks, context cancellation, and fail-closed adapter policies."
+
+[use]
+profile = "simulation-api@1"
+
+[scope]
+surface = "simulation.harness"
+writes = []
+reads = []
+indirect = ["simulation.v", "fault.v", "trace.v", "sha256.v"]
+
+[bind]
+code = ["adapters.v", "sim.v"]
+
+[cases.sim-net-delivery-order-and-partition]
+at = ["unit"]
+writes = []
+when.operation = "net_order_and_partition"
+when.int_input = 4
+when.int_arg = 100
+then.ok = false
+then.error_code = "240014"
+then.category = "unavailable"
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.sim-net-faults-drop-delay-duplicate]
+at = ["unit"]
+writes = []
+when.operation = "net_faults"
+when.int_input = 77
+when.int_arg = 250
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.int_tertiary = 350
+then.bool_output = true
+
+[cases.sim-disk-buffered-vs-fsync-crash-drop]
+at = ["unit"]
+writes = []
+when.operation = "disk_fsync_crash_drop"
+when.int_input = 64
+when.int_arg = 8
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.sim-disk-seeded-partial-crash-and-faults]
+at = ["unit"]
+writes = []
+when.operation = "disk_partial_crash_faults"
+when.int_input = 123
+when.int_arg = 16
+then.ok = false
+then.error_code = "240015"
+then.category = "unavailable"
+then.int_output = 16
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.sim-harness-deterministic-run-and-replay]
+at = ["unit"]
+writes = []
+when.operation = "sim_run_and_replay"
+when.int_input = 2026
+when.int_arg = 10
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.int_secondary = 1000
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.sim-harness-safety-invariant-violation]
+at = ["unit"]
+writes = []
+when.operation = "sim_safety_violation"
+when.int_input = 5
+then.ok = false
+then.error_code = "240012"
+then.category = "conflict"
+then.int_output = 5
+then.bool_output = false
+
+[cases.sim-harness-liveness-satisfied-vs-timeout]
+at = ["unit"]
+writes = []
+when.operation = "sim_liveness"
+when.int_input = 6
+when.int_arg = 4
+then.ok = false
+then.error_code = "240013"
+then.category = "timeout"
+then.int_output = 6
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.sim-harness-context-cancel-and-deadline]
+at = ["unit"]
+writes = []
+when.operation = "sim_context_cancel"
+then.ok = false
+then.error_code = "240017"
+then.category = "canceled"
+then.category_secondary = "timeout"
+then.int_output = 0
+then.int_secondary = 240018
+
+[cases.sim-harness-zero-value-and-disabled-adapters]
+at = ["unit"]
+writes = []
+when.operation = "harness_zero_and_disabled"
+then.ok = false
+then.error_code = "240023"
+then.category = "unavailable"
+then.category_secondary = "invalid_input"
+then.int_output = 240001
+then.int_secondary = 240002

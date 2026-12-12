@@ -1,0 +1,115 @@
+drift = "0.3"
+id = "simulation-robotics"
+intent = "Verify provider-agnostic Scenario and SimulationRun execution across PointMassProvider and DiffDriveProvider, canonical SHA-256 and CRC32C Receipt round-trip and tamper rejection, replay verification, mandatory SimToRealGap disclosure and .no_safety_claim boundary, SI unit and dimension checks, NaN/stability ceilings, context cancellation, and fail-closed zero-value rejection in simulation.robotics_sim."
+
+[use]
+profile = "simulation-api@1"
+
+[scope]
+surface = "simulation.robotics_sim"
+writes = []
+reads = []
+indirect = ["sha256.v", "engine/integrator.v"]
+
+[bind]
+code = ["robotics_sim/robotics_sim.v", "robotics_sim/providers.v"]
+
+[cases.robosim-point-mass-deterministic-run-and-receipt]
+at = ["unit"]
+writes = []
+when.operation = "point_mass_run_receipt"
+when.int_input = 7
+when.int_arg = 50
+then.ok = true
+then.error_code = ""
+then.int_output = 50
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.robosim-diff-drive-kinematics-and-replay-match]
+at = ["unit"]
+writes = []
+when.operation = "diff_drive_replay"
+when.int_input = 19
+when.int_arg = 40
+then.ok = false
+then.error_code = "242010"
+then.category = "conflict"
+then.int_output = 40
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.robosim-receipt-codec-roundtrip-and-tamper-rejected]
+at = ["unit"]
+writes = []
+when.operation = "receipt_roundtrip_tamper"
+when.int_input = 33
+then.ok = false
+then.error_code = "242011"
+then.category = "corrupt"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.robosim-sim-to-real-gap-mandatory-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "gap_mandatory_fail_closed"
+then.ok = false
+then.error_code = "242005"
+then.category = "invalid_input"
+then.int_output = 242003
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.robosim-scenario-units-and-dimension-mismatch-rejected]
+at = ["unit"]
+writes = []
+when.operation = "scenario_units_and_dims"
+then.ok = false
+then.error_code = "242008"
+then.category = "invalid_input"
+then.int_output = 242003
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.robosim-provider-failure-and-nan-state-rejected]
+at = ["unit"]
+writes = []
+when.operation = "provider_failure_and_nan"
+then.ok = false
+then.error_code = "242007"
+then.category = "invalid_input"
+then.category_secondary = "unavailable"
+then.int_output = 242009
+then.bool_output = true
+
+[cases.robosim-stability-norm-and-step-limit-rejected]
+at = ["unit"]
+writes = []
+when.operation = "stability_and_step_limit"
+then.ok = false
+then.error_code = "242018"
+then.category = "conflict"
+then.category_secondary = "limit_exceeded"
+then.int_output = 242006
+then.bool_output = true
+
+[cases.robosim-context-cancellation-halts-run]
+at = ["unit"]
+writes = []
+when.operation = "robosim_context_cancel"
+then.ok = false
+then.error_code = "242012"
+then.category = "canceled"
+then.category_secondary = "timeout"
+then.int_output = 242013
+
+[cases.robosim-zero-value-and-unset-policy-rejected]
+at = ["unit"]
+writes = []
+when.operation = "robosim_zero_and_unset"
+then.ok = false
+then.error_code = "242004"
+then.category = "invalid_input"
+then.int_output = 242001
+then.int_secondary = 242002
