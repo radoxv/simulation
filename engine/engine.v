@@ -7,9 +7,7 @@ module engine
 import base.clock
 import base.context as bctx
 import base.errors
-import collections
 import collections.slots
-import collections.tree
 import kernels.random
 import kernels.units
 import math
@@ -174,7 +172,7 @@ mut:
 }
 
 // Simulation is a bounded deterministic discrete-event simulation engine backed by
-// simulation.VirtualClock, collections.tree.Heap, and collections.slots.SlotMap
+// simulation.VirtualClock, a tuned 4-ary SoA EventHeap, and collections.slots.SlotMap
 // (.retire_slot wrap policy) with monotonic virtual time and state.Revision tracking.
 // Invariant: whenever heap.len() > 0, heap.peek() is a LIVE event.
 // Single owner; call destroy() idempotently under -gc none.
@@ -185,7 +183,7 @@ mut:
 	vclock          simulation.VirtualClock
 	rev             state.Revision
 	rng             &random.Rng = unsafe { nil }
-	heap            tree.Heap[HeapEventKey]
+	heap            EventHeap
 	store           slots.SlotMap[ScheduledEvent]
 	next_seq        u64
 	scheduled_cnt   u64
@@ -194,44 +192,6 @@ mut:
 	compact_cnt     u64
 	dispatching     bool
 	destroy_pending bool
-}
-
-fn cmp_priority_then_fifo(a HeapEventKey, b HeapEventKey) int {
-	if a.time_ns < b.time_ns {
-		return -1
-	}
-	if a.time_ns > b.time_ns {
-		return 1
-	}
-	if a.priority < b.priority {
-		return -1
-	}
-	if a.priority > b.priority {
-		return 1
-	}
-	if a.seq < b.seq {
-		return -1
-	}
-	if a.seq > b.seq {
-		return 1
-	}
-	return 0
-}
-
-fn cmp_fifo_only(a HeapEventKey, b HeapEventKey) int {
-	if a.time_ns < b.time_ns {
-		return -1
-	}
-	if a.time_ns > b.time_ns {
-		return 1
-	}
-	if a.seq < b.seq {
-		return -1
-	}
-	if a.seq > b.seq {
-		return 1
-	}
-	return 0
 }
 
 // new_simulation constructs a bounded discrete-event Simulation after validating cfg.
@@ -276,15 +236,7 @@ pub fn new_simulation(cfg EngineConfig) !Simulation {
 		}
 	}
 	heap_max := if cfg.max_events <= max_int / 2 { cfg.max_events * 2 } else { cfg.max_events }
-	cmp_fn := if cfg.tie_break_policy == .priority_then_fifo {
-		collections.CompareFn[HeapEventKey](cmp_priority_then_fifo)
-	} else {
-		collections.CompareFn[HeapEventKey](cmp_fifo_only)
-	}
-	mut heap := tree.new_heap[HeapEventKey](tree.HeapConfig{
-		initial_cap: cfg.max_events
-		max_cap:     heap_max
-	}, cmp_fn)!
+	mut heap := new_event_heap(cfg.max_events, heap_max, cfg.tie_break_policy)!
 	defer {
 		if !ok {
 			heap.destroy()
@@ -363,20 +315,12 @@ fn (mut s Simulation) advance_vclock_to(target_ns u64) ! {
 }
 
 fn (mut s Simulation) compact_heap() ! {
-	cmp_fn := if s.cfg.tie_break_policy == .priority_then_fifo {
-		collections.CompareFn[HeapEventKey](cmp_priority_then_fifo)
-	} else {
-		collections.CompareFn[HeapEventKey](cmp_fifo_only)
-	}
 	heap_max := if s.cfg.max_events <= max_int / 2 {
 		s.cfg.max_events * 2
 	} else {
 		s.cfg.max_events
 	}
-	mut new_heap := tree.new_heap[HeapEventKey](tree.HeapConfig{
-		initial_cap: s.cfg.max_events
-		max_cap:     heap_max
-	}, cmp_fn)!
+	mut new_heap := new_event_heap(s.cfg.max_events, heap_max, s.cfg.tie_break_policy)!
 	mut ok := false
 	defer {
 		if !ok {
@@ -386,7 +330,7 @@ fn (mut s Simulation) compact_heap() ! {
 	mut it := s.store.iter()
 	for {
 		if entry := it.next() {
-			new_heap.push(HeapEventKey{
+			new_heap.append_for_rebuild(HeapEventKey{
 				time_ns:  entry.value.time_ns
 				priority: entry.value.priority
 				seq:      entry.value.seq
@@ -396,6 +340,7 @@ fn (mut s Simulation) compact_heap() ! {
 			break
 		}
 	}
+	new_heap.heapify()
 	ok = true
 	s.heap.destroy()
 	s.heap = new_heap
@@ -420,10 +365,7 @@ pub fn (s &Simulation) next_event_ns() ?u64 {
 	if !s.initialized {
 		return none
 	}
-	if top := s.heap.peek() {
-		return top.time_ns
-	}
-	return none
+	return s.heap.peek_time_ns()
 }
 
 // next_random_u64 draws a deterministic u64 from s's seeded PRNG.

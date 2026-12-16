@@ -12,7 +12,7 @@ value:
 
 | Module | Owning types requiring `destroy()` | Borrowed views (NEVER freed by caller) |
 | --- | --- | --- |
-| `simulation` | `VirtualClock`, `FaultInjector`, `Trace`, `NetPacket`, `SimNet`, `SimDisk`, `Sim` | `TraceHeaderView`, `TraceEntryView`, `TraceReplayCursor` |
+| `simulation` | `VirtualClock`, `FaultInjector`, `Trace`, `NetPacket`, `SimNet`, `SimDisk`, `Sim` | `TraceHeaderView`, `TraceEntryView`, `TraceReplayCursor`, `TraceV2Index`, `TraceV2Cursor` |
 | `simulation.engine` | `Simulation`, `Integrator` | `EventView`, `ModelRef` |
 | `simulation.robotics_sim` | `Scenario`, `SimulationRun`, `Receipt`, `PointMassProvider`, `DiffDriveProvider` | `ProviderRef`, `StepSampleView`, `ReceiptView` |
 
@@ -73,7 +73,7 @@ intentional injected faults:
 | --- | --- |
 | `VirtualClock.advance` / `advance_ns` / `advance_to_ns` / `apply_wall_skew` | **Unchanged** (monotonic and wall clocks validated before mutating either) |
 | `FaultInjector.declare_point` / `inject` / `remove` | **Unchanged** (duplicate ID, undeclared point, incompatible kind, or capacity overflow leaves rule table unchanged) |
-| `Trace.record` / `encode_into` / `decode_trace` | **Unchanged** (`record` checks monotonic time, payload size, and capacity before appending; `decode_trace` frees partial entries on error) |
+| `Trace.record` / `encode_into` / `encode_v2_into` / `decode_trace` / `TraceV2Cursor.next` | **Unchanged** (`record` checks monotonic time, payload size, and capacity before appending; `encode_into`/`encode_v2_into` validate `dst.len` before writing; `decode_trace` frees partial entries on error; `TraceV2Cursor.next` validates chunk boundaries before advancing cursor state) |
 | `SimNet.send` / `try_deliver` / `partition` / `heal` | **Rejected request / capacity / full-trace error:** **unchanged** (queue, trace, counters, AND next RNG output rolled back via preflight snapshot). **Committed partition reject:** returns `err_network_partitioned`, increments `partition_rejected`, draws 0 RNG. **Committed `.fail_error` fault:** returns `err_fault_injected` and records trace/activation |
 | `SimDisk.write_sector` / `read_sector_into` / `fsync` | **Rejected request / capacity / full-trace error:** **unchanged** (including RNG). **Committed `.fail_error` fault:** returns `err_disk_io_fault`, increments `io_faults`, records trace, leaves disk bytes & pending sectors unchanged. **Committed `.partial_write` fault:** intentionally overlays prefix bytes onto latest pending (or durable) sector bytes |
 | `engine.Simulation.schedule` / `schedule_after` / `cancel` | **Unchanged** on past timestamp, capacity overflow, or invalid/cross-engine handle |

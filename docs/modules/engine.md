@@ -3,7 +3,7 @@
 - **Import:** `import simulation.engine`
 - **V6 Surface:** `simulation.engine` (P2)
 - **Error Code Range:** `241000..241999`
-- **Source Files:** `engine/engine.v`, `engine/integrator.v`
+- **Source Files:** `engine/engine.v`, `engine/event_heap.v`, `engine/integrator.v`
 
 ## Responsibilities
 
@@ -20,10 +20,13 @@ digital-twin numerical integration from distributed fault injection.
   (`kernels.random.Algorithm`), `initial_time_ns`, `max_events > 0`,
   `max_payload_bytes >= 0`, `tie_break_policy`.
 - Backed directly by `simulation.VirtualClock` (exporting
-  `clock_monotonic_source() !bctx.MonotonicClockRef`), `collections.tree.Heap`
-  (priority queue), and `collections.slots.SlotMap` (`.retire_slot` wrap policy
-  paired with non-repeating monotonic `seq` in `EventHandle`). Repeated
-  `schedule` + `cancel` cycles automatically compact dead heap tombstones, and
+  `clock_monotonic_source() !bctx.MonotonicClockRef`), an internal tuned 4-ary
+  Structure-of-Arrays min-heap (`EventHeap` in `engine/event_heap.v`, storing
+  contiguous 8-byte `time_ns` keys separately from metadata with unrolled
+  move-hole sifting and Floyd O(N) bottom-up `heapify()`), and
+  `collections.slots.SlotMap` (`.retire_slot` wrap policy paired with
+  non-repeating monotonic `seq` in `EventHandle`). Repeated `schedule` +
+  `cancel` cycles automatically compact dead heap tombstones in O(N) time, and
   stripping dead top entries on `cancel`/`step` maintains the invariant that
   `next_event_ns()` is an O(1) pure read-only `&Simulation` lookup.
 - `EventSpec` -> `schedule(spec) !EventHandle` /

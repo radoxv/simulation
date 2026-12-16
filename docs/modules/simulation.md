@@ -3,7 +3,7 @@
 - **Import:** `import simulation`
 - **V6 Surface:** `simulation` (P1)
 - **Error Code Range:** `240000..240999`
-- **Source Files:** `simulation.v`, `fault.v`, `trace.v`, `adapters.v`, `sim.v`, `sha256.v`
+- **Source Files:** `simulation.v`, `fault.v`, `trace.v`, `trace_v2.v`, `adapters.v`, `sim.v`, `sha256.v`
 
 ## Responsibilities
 
@@ -64,17 +64,54 @@ selection in rule insertion order:
   first rule that fires increments `activations`/`total_acts` and immediately
   returns; subsequent rules are not evaluated and draw 0 RNG.
 
-### 3. `Trace` & `TraceReplayCursor` (`trace.v`, `sha256.v`)
+### 3. `Trace`, `TraceReplayCursor`, `TraceV2Index`, & `TraceV2Cursor` (`trace.v`, `trace_v2.v`, `sha256.v`)
 
-- `TraceConfig` requires `checksum == .crc32c` for v1 `SIMT` binary framing.
-- **Canonical `SIMT` binary layout** (wrapped in a `codec` `.crc32c` frame):
+- `TraceConfig` requires `checksum == .crc32c` for `SIMT` binary framing.
+- **Canonical `SIMT` v1 binary layout** (`trace_format_version = 1`, wrapped in
+  a `codec` `.crc32c` frame):
   `magic("SIMT", 4B) || version(u16 LE) || seed(u64 LE) || rng_algo(u8) ||
   build_tag_len(u32 LE) || build_tag(UTF-8) || entry_count(u32 LE) ||
   [seq(u64 LE) || time_ns(u64 LE) || kind(u8) || actor_id(u32 LE) ||
   code(u32 LE) || payload_len(u32 LE) || payload]*`.
+- **Canonical `SIMT` v2 delta-encoded seekable binary layout**
+  (`trace_format_version_v2 = 2`, wrapped in a `codec` `.crc32c` frame):
+  - Configured via `TraceV2Options{ checkpoint_interval }` (fails closed on
+    `<= 0` or `> trace_max_checkpoint_interval` with `err_invalid_config`).
+  - `Trace.encoded_v2_size_bytes(opts) !int` and
+    `Trace.encode_v2_into(mut dst, opts) !int` (error-atomic on
+    `err_buffer_too_small`).
+  - Layout: `magic("SIMT", 4B) || version(2, u16 LE) || seed(u64 LE) ||
+    rng_algo(u8) || build_tag_len(u32 LE) || build_tag || entry_count(u32 LE) ||
+    checkpoint_interval(u32 LE) || checkpoint_count(u32 LE) ||
+    stream_byte_len(u32 LE) || [byte_offset(u64 LE) || time_ns(u64 LE)]* ||
+    delta_entry_stream`.
+  - Each delta entry starts with a 1-byte tag (`kind` in bits `0..3`, supporting
+    up to 15 non-unset kinds, currently `1..12`; delta presence flags in bits
+    `4..7`) followed only by non-zero canonical LEB128 `uvarint` (`time_ns`
+    delta, `payload_len`) and ZigZag `svarint` (`actor_id` and `code` signed
+    deltas). At every checkpoint boundary (`idx % checkpoint_interval == 0`),
+    decode state resets to `(cp.time_ns, actor=0, code=0)` so chunks decode
+    independently.
+  - Note: a v2 seek checkpoint is a **trace decode restart anchor**, not a full
+    application state snapshot.
+  - `decode_trace(src, .crc32c, limits) !Trace` decodes both v1 and v2 frames
+    transparently and performs exhaustive O(N) validation of every checkpoint
+    offset, timestamp monotonicity across chunks, payload limits, canonical
+    varints, checked arithmetic, and zero trailing bytes.
+  - `open_trace_v2_index(src, .crc32c, limits) !TraceV2Index` verifies the outer
+    CRC32C frame, header limits (`max_frame_bytes`, `max_entries`,
+    `max_tag_bytes`), and checkpoint directory in O(C) with zero heap
+    allocations; accessed chunks are validated fail-closed on demand by
+    `O(1 + interval)` `entry_at(index)`, `O(log C + interval)` `seek_time_ns(t)`
+    (returning the exact first entry `>= t` even across duplicate-timestamp runs
+    spanning checkpoints), and `TraceV2Cursor` (`cursor_at_index` /
+    `cursor_at_time_ns`), while `verify_all()` provides optional zero-allocation
+    O(N) whole-frame verification. Backing `src` bytes must remain alive,
+    unmodified, and unreallocated for the lifetime of `TraceV2Index` and any
+    derived views or cursors.
 - **Canonical SHA-256 digests (`Hasher256`):**
-  - `digest()`: `"SIMT-DIGEST-V1" || version(u16) || seed(u64) || rng_algo(u8) || write_str(build_tag) || entry_count(u32) || entries...`
-  - `entries_digest()`: `"SIMT-ENTRIES-V1" || version(u16) || seed(u64) || rng_algo(u8) || entry_count(u32) || entries...` (used by `.cross_build_deterministic`).
+  - `digest()`: `"SIMT-DIGEST-V1" || version(u16) || seed(u64) || rng_algo(u8) || write_str(build_tag) || entry_count(u32) || entries...` (bit-identical across v1 and v2 wire encodings).
+  - `entries_digest()`: `"SIMT-ENTRIES-V1" || version(u16) || seed(u64) || rng_algo(u8) || entry_count(u32) || entries...` (used by `.cross_build_deterministic`; bit-identical across v1 and v2).
 - `verify_replay(other, policy) !ReplayReport`: returns a `ReplayReport`
   (`matched = false` and `first_divergence_index` on divergence, `-1` on match,
   `-2` on header mismatch); returns error only on uninitialized trace or `.unset`

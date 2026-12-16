@@ -12,7 +12,7 @@ import memory
 import time
 
 // version matches v.mod.
-pub const version = '0.1.0'
+pub const version = '0.2.0'
 
 // Local stable error codes for module simulation (240000..240999).
 pub const err_invalid_config = 240001

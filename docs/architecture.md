@@ -46,8 +46,8 @@ Phase 01..07 lower layers ONLY:
 | Hardware/scalar CRC32C & byte compare | `kernels.bits.crc32c*`, `kernels.bytes.equal_bytes` | `simulation`, `simulation.robotics_sim` |
 | Numerical norms & NaN policy | `kernels.NanPolicy`, `kernels.numeric.norm_l2` | `simulation.engine`, `simulation.robotics_sim` |
 | Dimensional SI physical quantities | `kernels.units` (`Unit`, `Quantity`, `Dimension`) | `simulation.engine`, `simulation.robotics_sim` |
-| Bounded binary framing & endianness | `codec` (`Writer`, `Reader`, `ChecksumPolicy`, `encode_frame_into`, `decode_frame`) | `simulation`, `simulation.robotics_sim` |
-| Bounded priority queue & generational handles | `collections.tree.Heap[T]`, `collections.slots.SlotMap[T]` | `simulation`, `simulation.engine` |
+| Bounded binary framing, varints & endianness | `codec` (`Writer`, `Reader`, `ChecksumPolicy`, `encode_frame_into`, `decode_frame`, `decode_uvarint`, `decode_svarint`) | `simulation`, `simulation.robotics_sim` |
+| Bounded priority queue & generational handles | `collections.tree.Heap[T]` (`SimNet`), internal 4-ary SoA `EventHeap` (`simulation.engine`), `collections.slots.SlotMap[T]` | `simulation`, `simulation.engine` |
 | Monotonic revisions & receipt statuses | `state.Revision`, `state.ReceiptStatus` | `simulation.engine`, `simulation.robotics_sim` |
 | Virtual-clock timer wheel interop | `tasks.schedule.WheelScheduler` driven by `VirtualClock.monotonic_source()` | examples & tests |
 

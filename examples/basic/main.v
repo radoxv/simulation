@@ -196,6 +196,31 @@ fn run_sim_harness_showcase() ! {
 	}
 	rep := s1.replay_verify(&decoded, .exact_strict)!
 	assert rep.matched
+
+	v2_opts := simulation.TraceV2Options{
+		checkpoint_interval: 4
+	}
+	v2_size := s1.trace_view().encoded_v2_size_bytes(v2_opts)!
+	mut v2_buf := []u8{len: v2_size, cap: v2_size}
+	defer {
+		unsafe { v2_buf.free() }
+	}
+	_ = s1.trace_view().encode_v2_into(mut v2_buf, v2_opts)!
+	v2_limits := simulation.TraceDecodeLimits{
+		max_frame_bytes:   u64(v2_size) + 64
+		max_entries:       64
+		max_payload_bytes: 256
+		max_tag_bytes:     64
+	}
+	mut decoded_v2 := simulation.decode_trace(v2_buf, .crc32c, v2_limits)!
+	defer {
+		decoded_v2.destroy()
+	}
+	rep_v2 := s1.replay_verify(&decoded_v2, .exact_strict)!
+	assert rep_v2.matched
+	v2_idx := simulation.open_trace_v2_index(v2_buf, .crc32c, v2_limits)!
+	seek_res := v2_idx.seek_time_ns(0)!
+	assert seek_res.found && seek_res.index == 0
 }
 
 fn run_engine_and_integrator() ! {
@@ -365,7 +390,7 @@ fn run_robotics_providers() ! {
 }
 
 fn run_example() ! {
-	assert simulation.version == '0.1.0'
+	assert simulation.version == '0.2.0'
 	run_clock_and_scheduler()!
 	run_sim_harness_showcase()!
 	run_engine_and_integrator()!

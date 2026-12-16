@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "simulation-core"
-intent = "Verify monotonic VirtualClock bounds and wall-skew isolation, declared-point-only FaultInjector determinism and schedule limits, binary CRC32C/SHA-256 Trace round-trip and tamper rejection, nondeterministic-input TraceReplayCursor verification, NIST SHA-256 vectors, and fail-closed zero-value and unset-policy rejection in simulation."
+intent = "Verify monotonic VirtualClock bounds and wall-skew isolation, declared-point-only FaultInjector determinism and schedule limits, binary CRC32C/SHA-256 v1 and v2 delta-encoded seekable Trace round-trip, digest parity, random seek, and tamper rejection, nondeterministic-input TraceReplayCursor verification, NIST SHA-256 vectors, and fail-closed zero-value and unset-policy rejection in simulation."
 
 [use]
 profile = "simulation-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = "none"
 
 [bind]
-code = ["simulation.v", "fault.v", "trace.v", "sha256.v"]
+code = ["simulation.v", "fault.v", "trace.v", "trace_v2.v", "sha256.v"]
 
 [cases.sim-virtual-clock-monotonic-and-bounds]
 at = ["unit"]
@@ -130,6 +130,51 @@ then.ok = true
 then.error_code = ""
 then.text_output = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 then.bool_output = true
+
+[cases.sim-trace-v2-delta-roundtrip-and-digest-parity]
+at = ["unit"]
+writes = []
+when.operation = "trace_v2_roundtrip_parity"
+when.text_arg = "build-v2"
+when.int_input = 16
+when.int_arg = 4
+then.ok = false
+then.error_code = "240001"
+then.category = "invalid_input"
+then.int_output = 16
+then.int_secondary = 4
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
+
+[cases.sim-trace-v2-seek-index-and-cursor]
+at = ["unit"]
+writes = []
+when.operation = "trace_v2_seek_and_cursor"
+when.int_input = 32
+when.int_arg = 8
+then.ok = false
+then.error_code = "240016"
+then.category = "invalid_input"
+then.int_output = 10
+then.int_secondary = 26
+then.int_tertiary = 22
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.sim-trace-v2-corruption-fail-closed]
+at = ["unit"]
+writes = []
+when.operation = "trace_v2_corruption"
+when.int_arg = 2
+then.ok = false
+then.error_code = "240010"
+then.category = "corrupt"
+then.int_output = 240010
+then.int_secondary = 240010
+then.int_tertiary = 240010
+then.bool_output = true
+then.bool_secondary = true
 
 [approval]
 behavior_ref = "dr2b:a840ad90daa2"
