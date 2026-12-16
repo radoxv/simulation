@@ -477,12 +477,12 @@ fn decode_trace_entries(mut out Trace, mut r codec.Reader, entry_count u32, limi
 	}
 }
 
-// decode_trace decodes and validates a CRC32C-framed binary trace from src.
+// decode_trace decodes and validates a CRC32C-framed binary trace (v1 or v2) from src.
 // Requires checksum == .crc32c; rejects bad magic, unknown version, checksum mismatch,
 // trailing bytes, non-monotonic timestamps, non-contiguous sequences, or exceeded limits.
 pub fn decode_trace(src []u8, checksum codec.ChecksumPolicy, limits TraceDecodeLimits) !Trace {
 	if checksum != .crc32c {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'trace v1 requires crc32c checksum policy')
+		return errors.new_literal(err_invalid_config, .invalid_input, 'trace decode requires crc32c checksum policy')
 	}
 	limits.validate()!
 	if u64(src.len) > limits.max_frame_bytes {
@@ -500,6 +500,14 @@ pub fn decode_trace(src []u8, checksum codec.ChecksumPolicy, limits TraceDecodeL
 	}
 	if consumed != src.len {
 		return errors.new_literal(err_invalid_trace, .corrupt, 'trailing bytes after trace frame')
+	}
+	if frame.payload.len >= 6 && frame.payload[0] == trace_magic[0]
+		&& frame.payload[1] == trace_magic[1] && frame.payload[2] == trace_magic[2]
+		&& frame.payload[3] == trace_magic[3] {
+		ver_peek := trace_read_u16_le(frame.payload, 4)
+		if ver_peek == trace_format_version_v2 {
+			return decode_trace_v2_payload(frame.payload, limits)
+		}
 	}
 	mut r := unsafe { &codec.Reader(vcalloc(int(sizeof(codec.Reader)))) }
 	if r == unsafe { nil } {

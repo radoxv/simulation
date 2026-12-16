@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "simulation-engine"
-intent = "Verify discrete-event Simulation deterministic tie-break ordering, generational cancel and tombstone compaction, monotonic advance and past-time rejection, SI-unit scheduling with state.Revision tracking, atomic context cancellation, RK4 4th-order convergence, Velocity Verlet symplectic energy preservation and time-reversibility, error-atomic NaN/stability rejection, and fail-closed zero-value rejection in simulation.engine."
+intent = "Verify discrete-event Simulation tuned 4-ary SoA event queue deterministic tie-break ordering, generational cancel and O(N) tombstone compaction, monotonic advance and past-time rejection, SI-unit scheduling with state.Revision tracking, atomic context cancellation, RK4 4th-order convergence, Velocity Verlet symplectic energy preservation and time-reversibility, error-atomic NaN/stability rejection, and fail-closed zero-value rejection in simulation.engine."
 
 [use]
 profile = "simulation-api@1"
@@ -12,7 +12,7 @@ reads = []
 indirect = ["simulation.v", "trace.v", "sha256.v"]
 
 [bind]
-code = ["engine/engine.v", "engine/integrator.v"]
+code = ["engine/engine.v", "engine/event_heap.v", "engine/integrator.v"]
 
 [cases.engine-des-stable-tie-break-priority-and-fifo]
 at = ["unit"]
@@ -118,6 +118,19 @@ then.error_code = "241002"
 then.category = "invalid_input"
 then.int_output = 241001
 then.int_secondary = 241002
+
+[cases.engine-des-dary-heap-ties-and-rebuild]
+at = ["unit"]
+writes = []
+when.operation = "des_dary_ties_rebuild"
+when.int_input = 32
+when.int_limit = 16
+then.ok = true
+then.error_code = ""
+then.int_output = 32
+then.bool_output = true
+then.bool_secondary = true
+then.bool_tertiary = true
 
 [approval]
 behavior_ref = "dr2b:c76217536d5f"

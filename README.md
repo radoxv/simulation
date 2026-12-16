@@ -9,8 +9,8 @@ Deterministic systems and discrete-event simulation for V: virtual clocks,
 fault injection, binary trace replay, simulated network and disk adapters,
 ODE/symplectic integrators, and robotics simulation receipts.
 
-- **Repeatable single-process runs:** routes time through `VirtualClock`, randomness through seeded `kernels.random.Rng`, and logs nondeterministic inputs into CRC32C/SHA-256 `Trace` files.
-- **Discrete events & continuous physics:** `simulation.engine` combines a stable `(time_ns, priority, seq)` event queue with Euler, RK4, symplectic Euler, and Velocity Verlet integrators.
+- **Repeatable single-process runs:** routes time through `VirtualClock`, randomness through seeded `kernels.random.Rng`, and logs nondeterministic inputs into CRC32C/SHA-256 `Trace` files (v1 fixed-header and v2 delta-encoded with seek checkpoints).
+- **Discrete events & continuous physics:** `simulation.engine` combines a tuned 4-ary SoA `(time_ns, priority, seq)` event queue with Euler, RK4, symplectic Euler, and Velocity Verlet integrators.
 - **GC and `-gc none`:** zero real OS disk or network I/O in production modules; Linux CI checks 0 leaks under ASan/LSan/UBSan.
 
 ## Installation
@@ -117,8 +117,8 @@ See [`examples/basic/main.v`](examples/basic/main.v) for `SimNet` partitions,
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [Simulation](docs/modules/simulation.md) | `import simulation` | `VirtualClock`, `FaultInjector`, binary `Trace`/`TraceReplayCursor`, `SimNet`, `SimDisk`, `Sim` harness |
-| [Engine](docs/modules/engine.md) | `import simulation.engine` | Discrete-event `Simulation` with generational cancel, SI-unit scheduling, `Integrator` (Euler, RK4, Symplectic Euler, Velocity Verlet) |
+| [Simulation](docs/modules/simulation.md) | `import simulation` | `VirtualClock`, `FaultInjector`, binary v1/v2 delta-seekable `Trace`/`TraceV2Index`/`TraceReplayCursor`, `SimNet`, `SimDisk`, `Sim` harness |
+| [Engine](docs/modules/engine.md) | `import simulation.engine` | Discrete-event `Simulation` (tuned 4-ary SoA event queue, generational cancel, SI-unit scheduling), `Integrator` (Euler, RK4, Symplectic Euler, Velocity Verlet) |
 | [Robotics Sim](docs/modules/robotics_sim.md) | `import simulation.robotics_sim` | `Scenario`, `ProviderRef`, `SimulationRun`, SHA-256 `Receipt` with `SimToRealGap`, `PointMassProvider`, `DiffDriveProvider` |
 
 ## Scope & Limits
@@ -137,8 +137,8 @@ See [`examples/basic/main.v`](examples/basic/main.v) for `SimNet` partitions,
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 36
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 40
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh

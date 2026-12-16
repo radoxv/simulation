@@ -3,6 +3,7 @@ module main
 import base.clock
 import base.context as bctx
 import base.errors
+import codec
 import kernels.random
 import simulation
 import tasks.schedule
@@ -1651,4 +1652,750 @@ fn test_disk_read_faults_dirty_partial_overlay_header_div_and_run_ceiling() {
 		return
 	}
 	assert crep.steps_executed == 1 && crep.final_time_ns == 90
+}
+
+fn frame_raw_payload_for_test(inner []u8) ![]u8 {
+	needed := codec.frame_header_bytes + inner.len + codec.frame_checksum_bytes
+	limits := codec.Limits{
+		max_frame_bytes:   u64(needed) + 64
+		max_nesting_depth: 1
+		max_elements:      1024
+		max_string_bytes:  128
+	}
+	mut out := []u8{len: needed}
+	_ = codec.encode_frame_into(mut out, inner, .crc32c, limits) or {
+		unsafe { out.free() }
+		return err
+	}
+	return out
+}
+
+fn write_u32_le_test(mut buf []u8, off int, v u32) {
+	buf[off] = u8(v & 0xff)
+	buf[off + 1] = u8((v >> 8) & 0xff)
+	buf[off + 2] = u8((v >> 16) & 0xff)
+	buf[off + 3] = u8((v >> 24) & 0xff)
+}
+
+fn write_u64_le_test(mut buf []u8, off int, v u64) {
+	buf[off] = u8(v & 0xff)
+	buf[off + 1] = u8((v >> 8) & 0xff)
+	buf[off + 2] = u8((v >> 16) & 0xff)
+	buf[off + 3] = u8((v >> 24) & 0xff)
+	buf[off + 4] = u8((v >> 32) & 0xff)
+	buf[off + 5] = u8((v >> 40) & 0xff)
+	buf[off + 6] = u8((v >> 48) & 0xff)
+	buf[off + 7] = u8((v >> 56) & 0xff)
+}
+
+fn test_trace_v2_options_empty_extremes_and_roundtrip() {
+	// Zero/invalid TraceV2Options fail closed.
+	mut tr := make_test_trace(77, 'v2-extremes', 32, 64)
+	defer { tr.destroy() }
+	if _ := tr.encoded_v2_size_bytes(simulation.TraceV2Options{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := tr.encoded_v2_size_bytes(simulation.TraceV2Options{
+		checkpoint_interval: simulation.trace_max_checkpoint_interval + 1
+	}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	// Zero-value TraceV2Index and TraceV2Cursor fail closed with err_uninitialized.
+	zidx := simulation.TraceV2Index{}
+	assert !zidx.is_initialized() && zidx.build_tag_bytes().len == 0
+	if _ := zidx.entry_at(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := zidx.seek_time_ns(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_uninitialized
+		errors.destroy_error(err)
+	}
+	mut zcur := simulation.TraceV2Cursor{}
+	if _ := zcur.next() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	// Empty trace v2 round-trip and index behavior.
+	opts4 := simulation.TraceV2Options{
+		checkpoint_interval: 4
+	}
+	e_sz := tr.encoded_v2_size_bytes(opts4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut e_buf := []u8{len: e_sz}
+	defer { unsafe { e_buf.free() } }
+	_ = tr.encode_v2_into(mut e_buf, opts4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   4096
+		max_entries:       32
+		max_payload_bytes: 64
+		max_tag_bytes:     64
+	}
+	mut dec_empty := simulation.decode_trace(e_buf, .crc32c, lim) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { dec_empty.destroy() }
+	assert dec_empty.len() == 0
+	d_orig := tr.digest() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	d_emp := dec_empty.digest() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert simulation.digest_equals(d_orig, d_emp)
+	eidx := simulation.open_trace_v2_index(e_buf, .crc32c, lim) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert eidx.is_initialized() && eidx.entry_count() == 0 && eidx.checkpoint_count() == 0
+		&& eidx.checkpoint_interval() == 4
+	eres := eidx.seek_time_ns(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !eres.found && eres.index == -1
+	if _ := eidx.entry_at(0) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_out_of_bounds
+		errors.destroy_error(err)
+	}
+	mut ecur := eidx.cursor_at_time_ns(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert ecur.remaining() == 0 && ecur.position() == 0
+
+	// Extremes: non-monotonic u32 actor/code (0 <-> max_u32), 0..max_u64 timestamps, duplicates, payloads.
+	empty_p := []u8{}
+	p1 := [u8(0xaa), 0xbb, 0xcc]
+	p2 := [u8(0x01)]
+	defer {
+		unsafe {
+			p1.free()
+			p2.free()
+		}
+	}
+	_ = tr.record(0, .clock_advance, 0, max_u32, empty_p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(0, .event_dispatch, max_u32, 0, p1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(500, .fault_triggered, 0, max_u32, empty_p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(500, .net_send, 12345, 54321, p2) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(max_u64 - 1, .disk_fsync, max_u32, max_u32, empty_p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(max_u64, .state_digest, 0, 1, p1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(max_u64, .nondet_input, 7, 7, empty_p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	// Short buffer rejection is error-atomic.
+	v2_sz := tr.encoded_v2_size_bytes(opts4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut short := []u8{len: v2_sz - 1, init: u8(0x5a)}
+	defer { unsafe { short.free() } }
+	if _ := tr.encode_v2_into(mut short, opts4) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_buffer_too_small
+		for b in short {
+			assert b == 0x5a
+		}
+		errors.destroy_error(err)
+	}
+
+	// Test cp_interval = 1, 3, 4, 16 (including > entry_count).
+	intervals := [1, 3, 4, 16]
+	defer { unsafe { intervals.free() } }
+	for iv in intervals {
+		iv_opts := simulation.TraceV2Options{
+			checkpoint_interval: iv
+		}
+		sz := tr.encoded_v2_size_bytes(iv_opts) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		mut buf := []u8{len: sz}
+		written := tr.encode_v2_into(mut buf, iv_opts) or {
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert written == sz
+		mut dec := simulation.decode_trace(buf, .crc32c, lim) or {
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		d1 := tr.digest() or {
+			dec.destroy()
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		d2 := dec.digest() or {
+			dec.destroy()
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		ed1 := tr.entries_digest() or {
+			dec.destroy()
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		ed2 := dec.entries_digest() or {
+			dec.destroy()
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert simulation.digest_equals(d1, d2) && simulation.digest_equals(ed1, ed2)
+		rep := tr.verify_replay(&dec, .exact_strict) or {
+			dec.destroy()
+			unsafe { buf.free() }
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert rep.matched
+		dec.destroy()
+		unsafe { buf.free() }
+	}
+
+	// Passing v1 bytes to open_trace_v2_index fails closed with err_invalid_trace.
+	v1_sz := tr.encoded_size_bytes() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v1_buf := []u8{len: v1_sz}
+	defer { unsafe { v1_buf.free() } }
+	_ = tr.encode_into(mut v1_buf) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _ := simulation.open_trace_v2_index(v1_buf, .crc32c, lim) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_trace
+		errors.destroy_error(err)
+	}
+}
+
+fn test_trace_v2_seek_duplicate_timestamps_and_cursor() {
+	mut tr := make_test_trace(101, 'seek-dup', 64, 32)
+	defer { tr.destroy() }
+	p_a := [u8(0xde), 0xad]
+	empty_p := []u8{}
+	defer { unsafe { p_a.free() } }
+	// Entries 0..9: time_ns = 100 * i (0..900)
+	// Entries 10..25: ALL have duplicate time_ns = 5000 (spanning checkpoints at 8, 16, 24!)
+	// Entries 26..31: time_ns = 6000 + 100 * (i - 26)
+	for i in 0 .. 32 {
+		t_ns := if i < 10 {
+			u64(i * 100)
+		} else if i <= 25 {
+			u64(5000)
+		} else {
+			u64(6000 + (i - 26) * 100)
+		}
+		payload := if (i % 3) == 0 { p_a } else { empty_p }
+		_ = tr.record(t_ns, .event_dispatch, u32(i % 5), u32(100 - i), payload) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	opts := simulation.TraceV2Options{
+		checkpoint_interval: 8
+	}
+	sz := tr.encoded_v2_size_bytes(opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut buf := []u8{len: sz}
+	defer { unsafe { buf.free() } }
+	_ = tr.encode_v2_into(mut buf, opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   u64(sz) + 64
+		max_entries:       64
+		max_payload_bytes: 32
+		max_tag_bytes:     64
+	}
+	idx := simulation.open_trace_v2_index(buf, .crc32c, lim) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert idx.entry_count() == 32 && idx.checkpoint_count() == 4
+	assert idx.build_tag_bytes().len == 8 && idx.seed() == 101 && idx.rng_algorithm() == .pcg32_v1
+	cp2_t := idx.checkpoint_time_ns(2) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert cp2_t == 5000
+	if _ := idx.checkpoint_time_ns(4) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_out_of_bounds
+		errors.destroy_error(err)
+	}
+
+	// Duplicate run spanning checkpoints 1, 2, 3: MUST return first occurrence index 10!
+	r_dup := idx.seek_time_ns(5000) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_dup.found && r_dup.index == 10 && r_dup.entry.time_ns == 5000
+		&& r_dup.entry.seq == 11 && r_dup.entry.code == 90
+
+	// Seeking just past 5000 MUST jump to index 26 (time_ns = 6000)!
+	r_after := idx.seek_time_ns(5001) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r_after.found && r_after.index == 26 && r_after.entry.time_ns == 6000
+
+	// Seeking to 0 returns index 0; past end returns found=false.
+	r0 := idx.seek_time_ns(0) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert r0.found && r0.index == 0 && r0.entry.payload.len == 2
+	r_end := idx.seek_time_ns(999999) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !r_end.found && r_end.index == -1
+
+	// Cursor starting at time 5000 streams indices 10..31 seamlessly across checkpoint boundaries!
+	mut cur := idx.cursor_at_time_ns(5000) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert cur.position() == 10 && cur.remaining() == 22
+	for expected_idx in 10 .. 32 {
+		step := cur.next() or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		orig := tr.at(expected_idx) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert step.found && step.index == expected_idx && step.entry.seq == orig.seq
+			&& step.entry.time_ns == orig.time_ns && step.entry.kind == orig.kind
+			&& step.entry.actor_id == orig.actor_id && step.entry.code == orig.code
+			&& step.entry.payload.len == orig.payload.len
+		for bi in 0 .. orig.payload.len {
+			assert step.entry.payload[bi] == orig.payload[bi]
+		}
+	}
+	eof_step := cur.next() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert !eof_step.found && cur.remaining() == 0
+	idx.verify_all() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+}
+
+fn expect_v2_open_and_decode_err(frame []u8, lim simulation.TraceDecodeLimits, expected_code int) {
+	if mut dec := simulation.decode_trace(frame, .crc32c, lim) {
+		dec.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+	}
+	if _ := simulation.open_trace_v2_index(frame, .crc32c, lim) {
+		assert false
+	} else {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+	}
+}
+
+fn expect_v2_chunk_err(frame []u8, lim simulation.TraceDecodeLimits, expected_code int) {
+	if mut dec := simulation.decode_trace(frame, .crc32c, lim) {
+		dec.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+	}
+	idx := simulation.open_trace_v2_index(frame, .crc32c, lim) or {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+		return
+	}
+	if _ := idx.verify_all() {
+		assert false
+	} else {
+		assert errors.code_of(err) == expected_code
+		errors.destroy_error(err)
+	}
+}
+
+fn test_trace_v2_corruption_and_forged_checkpoints_fail_closed() {
+	mut tr := make_test_trace(55, 'corrupt', 16, 16)
+	defer { tr.destroy() }
+	p4 := [u8(1), 2, 3, 4]
+	defer { unsafe { p4.free() } }
+	_ = tr.record(100, .clock_advance, 1, 10, p4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(200, .event_dispatch, 2, 20, p4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(300, .fault_triggered, 3, 30, p4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = tr.record(400, .state_digest, 4, 40, p4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	opts := simulation.TraceV2Options{
+		checkpoint_interval: 2
+	}
+	sz := tr.encoded_v2_size_bytes(opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut valid_frame := []u8{len: sz}
+	defer { unsafe { valid_frame.free() } }
+	_ = tr.encode_v2_into(mut valid_frame, opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   4096
+		max_entries:       16
+		max_payload_bytes: 16
+		max_tag_bytes:     32
+	}
+
+	// Non-crc32c policy fails closed with err_invalid_config.
+	if _ := simulation.open_trace_v2_index(valid_frame, .none_checksum, lim) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// 1. Single-bit outer CRC32C tamper fails closed on both decode_trace and open_trace_v2_index.
+	mut bitflip := valid_frame.clone()
+	defer { unsafe { bitflip.free() } }
+	bitflip[bitflip.len / 2] ^= 0x01
+	expect_v2_open_and_decode_err(bitflip, lim, simulation.err_invalid_trace)
+
+	// 2. Trailing byte after valid frame fails closed.
+	mut trailing := []u8{len: valid_frame.len + 1}
+	defer { unsafe { trailing.free() } }
+	copy(mut trailing, valid_frame)
+	trailing[valid_frame.len] = 0x00
+	expect_v2_open_and_decode_err(trailing, lim, simulation.err_invalid_trace)
+
+	// Extract valid inner payload (between 12-byte frame header and 4-byte CRC32C trailer)
+	// so we can forge recomputed valid CRC32C frames targeting each inner invariant!
+	inner_len := valid_frame.len - codec.frame_header_bytes - codec.frame_checksum_bytes
+	base_inner := unsafe { valid_frame[codec.frame_header_bytes..codec.frame_header_bytes + inner_len] }
+	// Offsets for tag='corrupt' (len 7): meta_off = 19 + 7 = 26; dir_off = 42; cp0@42, cp1@58; stream_off = 74.
+	meta_off := 26
+	dir_off := 42
+	stream_off := 74
+
+	// 3. Unsupported version 3.
+	mut bad_ver := base_inner.clone()
+	bad_ver[4] = 3
+	bad_ver[5] = 0
+	f_ver := frame_raw_payload_for_test(bad_ver) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_ver, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_ver.free()
+		f_ver.free()
+	}
+
+	// 4. Forged checkpoint_interval = 0.
+	mut bad_iv := base_inner.clone()
+	write_u32_le_test(mut bad_iv, meta_off + 4, 0)
+	f_iv := frame_raw_payload_for_test(bad_iv) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_iv, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_iv.free()
+		f_iv.free()
+	}
+
+	// 5. Forged checkpoint_count mismatch (claim 1 instead of 2).
+	mut bad_cpc := base_inner.clone()
+	write_u32_le_test(mut bad_cpc, meta_off + 8, 1)
+	f_cpc := frame_raw_payload_for_test(bad_cpc) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_cpc, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_cpc.free()
+		f_cpc.free()
+	}
+
+	// 6. Forged cp[0].byte_offset != 0.
+	mut bad_cp0 := base_inner.clone()
+	write_u64_le_test(mut bad_cp0, dir_off, 1)
+	f_cp0 := frame_raw_payload_for_test(bad_cp0) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_cp0, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_cp0.free()
+		f_cp0.free()
+	}
+
+	// 7. Forged cp[1].byte_offset out of bounds.
+	mut bad_oob := base_inner.clone()
+	write_u64_le_test(mut bad_oob, dir_off + 16, 9999)
+	f_oob := frame_raw_payload_for_test(bad_oob) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_oob, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_oob.free()
+		f_oob.free()
+	}
+
+	// 8. Forged non-monotonic cp[1].time_ns < cp[0].time_ns (50 < 100).
+	mut bad_ts := base_inner.clone()
+	write_u64_le_test(mut bad_ts, dir_off + 16 + 8, 50)
+	f_ts := frame_raw_payload_for_test(bad_ts) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_ts, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_ts.free()
+		f_ts.free()
+	}
+
+	// 9. Forged cp[1].time_ns = 150 (monotonic wrt cp[0]=100, but entry 1 in chunk 0 has time_ns=200 > 150!).
+	mut bad_cross := base_inner.clone()
+	write_u64_le_test(mut bad_cross, dir_off + 16 + 8, 150)
+	f_cross := frame_raw_payload_for_test(bad_cross) or { panic('frame') }
+	expect_v2_chunk_err(f_cross, lim, simulation.err_invalid_trace)
+	// Also caught by TraceV2Index.entry_at(1), seek_time_ns(120), and TraceV2Cursor.next() atomically!
+	bad_cross_idx := simulation.open_trace_v2_index(f_cross, .crc32c, lim) or {
+		unsafe {
+			bad_cross.free()
+			f_cross.free()
+		}
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _ := bad_cross_idx.entry_at(1) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_trace
+		errors.destroy_error(err)
+	}
+	if _ := bad_cross_idx.seek_time_ns(120) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_trace
+		errors.destroy_error(err)
+	}
+	mut bad_cur := bad_cross_idx.cursor_at_index(0) or {
+		unsafe {
+			bad_cross.free()
+			f_cross.free()
+		}
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = bad_cur.next() or {
+		unsafe {
+			bad_cross.free()
+			f_cross.free()
+		}
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert bad_cur.position() == 1
+	if _ := bad_cur.next() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_trace
+		assert bad_cur.position() == 1 // Error-atomic: position unchanged on failure!
+		errors.destroy_error(err)
+	}
+	unsafe {
+		bad_cross.free()
+		f_cross.free()
+	}
+
+	// 10. Forged checkpoint anchor entry carrying flag_time_delta bit (0x10).
+	mut bad_anc := base_inner.clone()
+	bad_anc[stream_off] |= 0x10
+	f_anc := frame_raw_payload_for_test(bad_anc) or { panic('frame') }
+	expect_v2_open_and_decode_err(f_anc, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_anc.free()
+		f_anc.free()
+	}
+
+	// 11. Forged trailing garbage byte inside last chunk (increment stream_len + append 0x01).
+	mut bad_trail := []u8{len: base_inner.len + 1}
+	copy(mut bad_trail, base_inner)
+	orig_slen := u32(base_inner[meta_off + 12]) | (u32(base_inner[meta_off + 13]) << 8) | (u32(base_inner[meta_off + 14]) << 16) | (u32(base_inner[meta_off + 15]) << 24)
+	write_u32_le_test(mut bad_trail, meta_off + 12, orig_slen + 1)
+	bad_trail[base_inner.len] = 0x01
+	f_trail := frame_raw_payload_for_test(bad_trail) or { panic('frame') }
+	expect_v2_chunk_err(f_trail, lim, simulation.err_invalid_trace)
+	unsafe {
+		bad_trail.free()
+		f_trail.free()
+	}
+
+	// 12. Forged non-canonical overlong varint & u64 timestamp overflow & negative actor underflow.
+	// Build minimal 2-entry v2 inner payload (tag='a', cp_interval=2, cp_count=1).
+	// Test A: non-canonical overlong uvarint [0x80, 0x00] for time_delta on entry 1.
+	mut overlong := []u8{len: 35 + 1 + 16 + 4}
+	overlong[0] = `S`
+	overlong[1] = `I`
+	overlong[2] = `M`
+	overlong[3] = `T`
+	overlong[4] = 2
+	overlong[14] = u8(random.Algorithm.pcg32_v1)
+	write_u32_le_test(mut overlong, 15, 1)
+	overlong[19] = `a`
+	write_u32_le_test(mut overlong, 20, 2) // entry_count
+	write_u32_le_test(mut overlong, 24, 2) // cp_interval
+	write_u32_le_test(mut overlong, 28, 1) // cp_count
+	write_u32_le_test(mut overlong, 32, 4) // stream_len
+	write_u64_le_test(mut overlong, 36, 0) // cp0 offset
+	write_u64_le_test(mut overlong, 44, 10) // cp0 time_ns
+	overlong[52] = 0x01 // entry 0: kind=1, no deltas
+	overlong[53] = 0x11 // entry 1: kind=1 | flag_time_delta
+	overlong[54] = 0x80 // non-canonical overlong varint
+	overlong[55] = 0x00
+	f_ov := frame_raw_payload_for_test(overlong) or { panic('frame') }
+	expect_v2_chunk_err(f_ov, lim, simulation.err_invalid_trace)
+	unsafe { f_ov.free() }
+
+	// Test B: u64 timestamp overflow (cp0 time_ns = max_u64, entry 1 delta = 1).
+	write_u64_le_test(mut overlong, 44, max_u64)
+	write_u32_le_test(mut overlong, 32, 3)
+	mut u64_ov := overlong[..55].clone()
+	u64_ov[54] = 0x01
+	f_u64 := frame_raw_payload_for_test(u64_ov) or { panic('frame') }
+	expect_v2_chunk_err(f_u64, lim, simulation.err_invalid_trace)
+	unsafe {
+		u64_ov.free()
+		f_u64.free()
+	}
+
+	// Test C: actor_id signed delta underflow below 0 (cur_actor = 0, svarint -1 = zigzag 0x01).
+	write_u64_le_test(mut overlong, 44, 10)
+	mut neg_act := overlong[..55].clone()
+	neg_act[53] = 0x21 // kind=1 | flag_actor_delta
+	neg_act[54] = 0x01 // zigzag(-1)
+	f_neg := frame_raw_payload_for_test(neg_act) or { panic('frame') }
+	expect_v2_chunk_err(f_neg, lim, simulation.err_invalid_trace)
+	unsafe {
+		neg_act.free()
+		f_neg.free()
+		overlong.free()
+	}
+
+	// 13. Payload limit exceeded fails with err_limit_exceeded on decode_trace & verify_all.
+	tight_lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   4096
+		max_entries:       16
+		max_payload_bytes: 2
+		max_tag_bytes:     32
+	}
+	expect_v2_chunk_err(valid_frame, tight_lim, simulation.err_limit_exceeded)
 }

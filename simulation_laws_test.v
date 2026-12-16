@@ -696,3 +696,140 @@ fn test_law_sim_same_seed_replay_determinism() {
 		assert false
 	}
 }
+
+fn assert_trace_crc32c_eq(a &simulation.Trace, b &simulation.Trace) ! {
+	ca := a.crc32c()!
+	cb := b.crc32c()!
+	assert ca == cb
+}
+
+fn run_law_trace_v2_roundtrip_and_seek_oracle() ! {
+	n := 512
+	mut tr := simulation.new_trace(simulation.TraceConfig{
+		build_tag:         'law-v2-oracle'
+		seed:              202609
+		rng_algorithm:     .xoshiro256ss_v1
+		checksum:          .crc32c
+		max_entries:       n
+		max_payload_bytes: 32
+		max_tag_bytes:     32
+	})!
+	defer { tr.destroy() }
+
+	mut rng := random.seeded(random.seed_from_u64(0x50_5050), .pcg32_v1)!
+	mut t := u64(10_000)
+	mut actor := u32(1)
+	mut code := u32(10)
+	mut pbuf := []u8{len: 16}
+	defer { unsafe { pbuf.free() } }
+	for i in 0 .. 16 {
+		pbuf[i] = u8(i * 13 + 7)
+	}
+	empty_p := []u8{}
+	for i in 0 .. n {
+		r := rng.next_u64()!
+		// Frequent duplicate timestamps (37.5%) and non-monotonic actor/code jumps.
+		if (r & 7) >= 3 {
+			t += (r >> 3) & 0x3ff
+		}
+		if (r & 3) == 0 {
+			actor = u32((r >> 16) % 50)
+		}
+		if (r & 3) == 1 {
+			code = u32((r >> 24) % 100)
+		}
+		k_u8 := u8(1 + ((r >> 32) % 12))
+		kind := unsafe { simulation.TraceEntryKind(k_u8) }
+		plen := if (i & 3) == 0 { int((r >> 40) % 17) } else { 0 }
+		payload := if plen > 0 { pbuf[..plen] } else { empty_p }
+		_ = tr.record(t, kind, actor, code, payload)!
+	}
+
+	v1_sz := tr.encoded_size_bytes()!
+	mut v1_buf := []u8{len: v1_sz}
+	defer { unsafe { v1_buf.free() } }
+	_ = tr.encode_into(mut v1_buf)!
+
+	// Non-power-of-two checkpoint interval (17) exercises partial trailing chunk.
+	opts := simulation.TraceV2Options{
+		checkpoint_interval: 17
+	}
+	v2_sz := tr.encoded_v2_size_bytes(opts)!
+	assert v2_sz < v1_sz
+	mut v2_buf := []u8{len: v2_sz}
+	defer { unsafe { v2_buf.free() } }
+	_ = tr.encode_v2_into(mut v2_buf, opts)!
+
+	lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   u64(v1_sz) + 64
+		max_entries:       n
+		max_payload_bytes: 32
+		max_tag_bytes:     32
+	}
+	mut dec_v1 := simulation.decode_trace(v1_buf, .crc32c, lim)!
+	defer { dec_v1.destroy() }
+	mut dec_v2 := simulation.decode_trace(v2_buf, .crc32c, lim)!
+	defer { dec_v2.destroy() }
+
+	// Bit-identical canonical digest(), entries_digest(), crc32c(), and exact entry-by-entry parity.
+	assert simulation.digest_equals(tr.digest()!, dec_v2.digest()!)
+	assert simulation.digest_equals(dec_v1.digest()!, dec_v2.digest()!)
+	assert simulation.digest_equals(tr.entries_digest()!, dec_v2.entries_digest()!)
+	assert_trace_crc32c_eq(&tr, &dec_v2)!
+	rep := tr.verify_replay(&dec_v2, .exact_strict)!
+	assert rep.matched && rep.entries_compared == n
+
+	// Exhaustive index seek parity for every single entry 0..n-1.
+	idx := simulation.open_trace_v2_index(v2_buf, .crc32c, lim)!
+	for i in 0 .. n {
+		got := idx.entry_at(i)!
+		exp := tr.at(i)!
+		assert got.seq == exp.seq && got.time_ns == exp.time_ns && got.kind == exp.kind
+			&& got.actor_id == exp.actor_id && got.code == exp.code
+			&& got.payload.len == exp.payload.len
+		for j in 0 .. exp.payload.len {
+			assert got.payload[j] == exp.payload[j]
+		}
+	}
+
+	// Differential time-seek oracle across 200 boundary and random queries vs linear scan.
+	first_t := (tr.at(0)!).time_ns
+	last_t := tr.last_time_ns()
+	span := last_t - first_t + 20
+	for q in 0 .. 200 {
+		target := if q == 0 {
+			u64(0)
+		} else if q == 1 {
+			first_t
+		} else if q == 2 {
+			last_t
+		} else if q == 3 {
+			last_t + 1
+		} else {
+			first_t + (rng.next_u64()! % span)
+		}
+		mut exp_idx := -1
+		for i in 0 .. n {
+			if (tr.at(i)!).time_ns >= target {
+				exp_idx = i
+				break
+			}
+		}
+		res := idx.seek_time_ns(target)!
+		if exp_idx < 0 {
+			assert !res.found && res.index == -1
+		} else {
+			exp := tr.at(exp_idx)!
+			assert res.found && res.index == exp_idx && res.entry.time_ns == exp.time_ns
+				&& res.entry.seq == exp.seq && res.entry.actor_id == exp.actor_id
+				&& res.entry.code == exp.code
+		}
+	}
+}
+
+fn test_law_trace_v2_roundtrip_and_seek_oracle() {
+	run_law_trace_v2_roundtrip_and_seek_oracle() or {
+		errors.destroy_error(err)
+		assert false
+	}
+}

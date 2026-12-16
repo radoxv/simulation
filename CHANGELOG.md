@@ -4,7 +4,35 @@ All notable changes to `radoxv/simulation` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.1.0`.
+- No unreleased changes since `0.2.0`.
+
+## 0.2.0
+
+- `simulation` (`trace_v2.v`, `trace.v`): added canonical version-2 delta-encoded
+  `SIMT` binary trace serialization (`trace_format_version_v2`,
+  `trace_max_checkpoint_interval`, `TraceV2Options`, `Trace.encoded_v2_size_bytes`,
+  `Trace.encode_v2_into`) with periodic fixed-size 16-byte seek checkpoints,
+  backward-compatible v1 and v2 `decode_trace`, bit-identical canonical SHA-256
+  `digest()` / `entries_digest()`, zero-allocation random seek (`TraceV2Index`,
+  `open_trace_v2_index`, `verify_all`, `entry_at`, `seek_time_ns`,
+  `TraceSeekResult`), sequential cross-chunk streaming (`TraceV2Cursor`,
+  `cursor_at_index`, `cursor_at_time_ns`), and fail-closed validation against
+  outer CRC32C tamper, forged checkpoint offsets/timestamps (full O(N) on
+  `decode_trace`/`verify_all`, lazy per-chunk on `TraceV2Index`/`TraceV2Cursor`),
+  non-canonical varints, integer overflow, and trailing bytes.
+- `simulation.engine` (`engine/event_heap.v`, `engine/engine.v`): replaced the
+  generic binary heap in `Simulation` with a tuned 4-ary Structure-of-Arrays
+  (SoA) min-heap (`EventHeap`) separating hot 8-byte `time_ns` keys from cold
+  metadata with unrolled 4-child move-hole sifting and Floyd O(N) bottom-up
+  `heapify()` during tombstone compaction, preserving 100% identical
+  `(time_ns, priority, seq)` and `(time_ns, seq)` dispatch order and the O(1)
+  top-of-heap-always-live `next_event_ns()` invariant.
+- Release workflow (`.github/workflows/release.yml`): enabled
+  `attach_drift_evidence: true` for verified release DRIFT gate evidence.
+- DRIFT contracts (`simulation-core.toml`, `simulation-engine.toml`): expanded
+  from 36 to 40 cases (+3 v2 trace delta/seek/corruption cases, +1 d-ary heap
+  tie-break & rebuild case) with 240 killed contract mutants and 100k-event
+  differential oracles verified leak-free under `-gc none` ASan/LSan/UBSan.
 
 ## 0.1.0
 

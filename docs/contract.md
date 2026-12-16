@@ -5,13 +5,13 @@ DRIFT schema `0.3` is the sole authoritative behaviour contract for
 the local profile `.drift/profiles/simulation-api@1.toml`. README and module
 docs explain the API; they never override approved contracts.
 
-## Contract Inventory (4 contracts / 36 cases)
+## Contract Inventory (4 contracts / 40 cases)
 
 | Contract | Scope surface | Bound code | Indirect dependencies | Cases |
 | --- | --- | --- | --- | --- |
-| `.drift/contracts/simulation-core.toml` | `simulation.core` | `simulation.v`, `fault.v`, `trace.v`, `sha256.v` | `"none"` | 9 |
+| `.drift/contracts/simulation-core.toml` | `simulation.core` | `simulation.v`, `fault.v`, `trace.v`, `trace_v2.v`, `sha256.v` | `"none"` | 12 |
 | `.drift/contracts/simulation-harness.toml` | `simulation.harness` | `adapters.v`, `sim.v` | `simulation.v`, `fault.v`, `trace.v`, `sha256.v` | 9 |
-| `.drift/contracts/simulation-engine.toml` | `simulation.engine` | `engine/engine.v`, `engine/integrator.v` | `simulation.v`, `trace.v`, `sha256.v` | 9 |
+| `.drift/contracts/simulation-engine.toml` | `simulation.engine` | `engine/engine.v`, `engine/event_heap.v`, `engine/integrator.v` | `simulation.v`, `trace.v`, `sha256.v` | 10 |
 | `.drift/contracts/simulation-robotics.toml` | `simulation.robotics_sim` | `robotics_sim/robotics_sim.v`, `robotics_sim/providers.v` | `sha256.v`, `engine/integrator.v` | 9 |
 
 ## Per-Operation Slot Semantics (for Owner Review)
@@ -26,6 +26,9 @@ docs explain the API; they never override approved contracts.
   - `trace_nondet_cursor`: `int_output`=replayed `.nondet_input` count (`2`), `bool_output`=exact payload bytes copied via `next_nondet_input_into`, `error_code`=`240011` (`conflict`) on mismatched actor/code leaving cursor position unchanged.
   - `core_zero_and_unset`: `int_output`=`240001` (unset config), `error_code`/`int_secondary`=`240002` (zero-value objects).
   - `sha256_nist_vectors`: `text_output`=64-char hex digest of `"abc"`, `bool_output`=empty-input NIST vector also matched.
+  - `trace_v2_roundtrip_parity`: `int_output`=decoded entry count (`16`), `int_secondary`=checkpoint count (`4`), `bool_output`=canonical `digest()`/`entries_digest()` bit-identical to v1 & replay matched, `bool_secondary`=v2 frame strictly smaller than v1, `bool_tertiary`=one-byte-short `encode_v2_into` rejected atomically (`240020`), `error_code`=`240001` (`invalid_input`) on zero `TraceV2Options{}`.
+  - `trace_v2_seek_and_cursor`: `int_output`=first duplicate-timestamp match index (`10`) across checkpoint boundaries, `int_secondary`=post-duplicate match index (`26`), `int_tertiary`=streamed entries (`22`) via `TraceV2Cursor`, `bool_output`=all streamed entries matched `Trace.at`, `bool_secondary`=past-end `seek_time_ns` returned `found=false`, `error_code`=`240016` (`invalid_input`) on out-of-bounds `entry_at`.
+  - `trace_v2_corruption`: `error_code`=`240010` (`corrupt`), `int_output`/`int_secondary`/`int_tertiary`=`240010` on forged checkpoint timestamp (with valid recomputed CRC32C), non-canonical overlong varint, and v1 frame passed to `open_trace_v2_index`; `bool_output`/`bool_secondary`=trailing chunk byte and outer CRC32C single-bit flip rejected with `240010`.
 - **`simulation-harness.toml`:**
   - `net_order_and_partition`: `int_output`=delivered packets in `(deliver_at_ns, seq)` order (`2`), `bool_output`=symmetric partition blocks both directions, `bool_secondary`=post-heal delivery succeeds, `error_code`=`240014` (`unavailable`).
   - `net_faults`: `int_output`=duplicated deliveries (`2`), `int_secondary`=dropped packets (`1`), `int_tertiary`=delayed delivery timestamp (`350`), `bool_output`=stats conserved.
@@ -46,6 +49,7 @@ docs explain the API; they never override approved contracts.
   - `integrator_verlet_symplectic`: `when.int_input=2000` steps (`dt=0.01`), `int_output`=2000 steps run, `bool_output`=relative energy excursion `< 1e-3`, `bool_secondary`=time-reversal residual `< 1e-11`.
   - `integrator_nan_stability_atomic`: `error_code`=`241009` (NaN), `int_output`=`241014` (`category_secondary=conflict`, stability norm), `int_secondary`=`241011` (forbid_overlap), `bool_output`/`bool_secondary`/`bool_tertiary`=sentinel `dst` untouched on each of the 3 errors individually.
   - `engine_zero_and_unset`: `int_output`=`241001` (unset/odd symplectic dim), `error_code`/`int_secondary`=`241002` (zero-value `Simulation`/`Integrator`).
+  - `des_dary_ties_rebuild`: `int_output`=`32` events dispatched across both `.priority_then_fifo` and `.fifo_only` after forced tombstone compaction (`compactions > 0`), `bool_output`/`.fifo_only` `bool_secondary`=strict deterministic tie-break order verified, `bool_tertiary`=`next_event_ns()` matched live min on every step and `none` when empty.
 - **`simulation-robotics.toml`:**
   - `point_mass_run_receipt`: `int_output`=50 steps, `bool_output`=receipt `verify()` passed with both gaps & `.no_safety_claim`, `bool_secondary`=final position matches analytical $\cos(2 \cdot 0.5)$.
   - `diff_drive_replay`: `int_output`=40 steps, `bool_output`=same-seed A/B/A provider reuse satisfies `verify_replay_match`, `bool_secondary`=straight-line kinematics match analytical oracle, `error_code`=`242010` (`conflict`) on different seed with noise.

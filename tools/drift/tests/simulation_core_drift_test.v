@@ -2,11 +2,46 @@ module main
 
 import base.clock
 import base.errors
+import codec
 import drift_v
 import kernels.random
 import simulation
 import time
 import x.json2
+
+fn drift_frame_v2(inner []u8) ![]u8 {
+	needed := codec.frame_header_bytes + inner.len + codec.frame_checksum_bytes
+	clim := codec.Limits{
+		max_frame_bytes:   u64(needed) + 64
+		max_nesting_depth: 1
+		max_elements:      128
+		max_string_bytes:  64
+	}
+	mut out := []u8{len: needed}
+	_ = codec.encode_frame_into(mut out, inner, .crc32c, clim) or {
+		unsafe { out.free() }
+		return err
+	}
+	return out
+}
+
+fn drift_write_u32_le(mut buf []u8, off int, v u32) {
+	buf[off] = u8(v & 0xff)
+	buf[off + 1] = u8((v >> 8) & 0xff)
+	buf[off + 2] = u8((v >> 16) & 0xff)
+	buf[off + 3] = u8((v >> 24) & 0xff)
+}
+
+fn drift_write_u64_le(mut buf []u8, off int, v u64) {
+	buf[off] = u8(v & 0xff)
+	buf[off + 1] = u8((v >> 8) & 0xff)
+	buf[off + 2] = u8((v >> 16) & 0xff)
+	buf[off + 3] = u8((v >> 24) & 0xff)
+	buf[off + 4] = u8((v >> 32) & 0xff)
+	buf[off + 5] = u8((v >> 40) & 0xff)
+	buf[off + 6] = u8((v >> 48) & 0xff)
+	buf[off + 7] = u8((v >> 56) & 0xff)
+}
 
 fn drift_wall() clock.Timestamp {
 	return clock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual) or {
@@ -506,6 +541,279 @@ fn run_simulation_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			}
 			bool_out = empty_hex == 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 		}
+		'trace_v2_roundtrip_parity' {
+			btag := ctx.when_str(case_id, 'text_arg')!
+			n_entries := int(ctx.when_int(case_id, 'int_input')!)
+			cp_iv := int(ctx.when_int(case_id, 'int_arg')!)
+			mut tr := simulation.new_trace(simulation.TraceConfig{
+				build_tag:         btag
+				seed:              2026
+				rng_algorithm:     .pcg32_v1
+				checksum:          .crc32c
+				max_entries:       n_entries
+				max_payload_bytes: 32
+				max_tag_bytes:     32
+			})!
+			defer { tr.destroy() }
+			p2 := [u8(0xca), 0xfe]
+			empty_p := []u8{}
+			defer { unsafe { p2.free() } }
+			mut ts := u64(100)
+			for i in 0 .. n_entries {
+				if (i % 3) != 0 {
+					ts += u64(50 * (i + 1))
+				}
+				actor := if (i % 2) == 0 { u32(i) } else { max_u32 - u32(i) }
+				code_v := if (i % 2) == 0 { max_u32 - u32(i * 3) } else { u32(i * 7) }
+				pl := if (i % 4) == 0 { p2 } else { empty_p }
+				_ = tr.record(ts, .event_dispatch, actor, code_v, pl)!
+			}
+			v1_sz := tr.encoded_size_bytes()!
+			opts := simulation.TraceV2Options{
+				checkpoint_interval: cp_iv
+			}
+			v2_sz := tr.encoded_v2_size_bytes(opts)!
+			bool_sec = v2_sz < v1_sz
+			mut short_buf := []u8{len: v2_sz - 1, init: u8(0x66)}
+			defer { unsafe { short_buf.free() } }
+			if _ := tr.encode_v2_into(mut short_buf, opts) {
+			} else {
+				mut untouched := errors.code_of(err) == simulation.err_buffer_too_small
+				for b in short_buf {
+					if b != 0x66 {
+						untouched = false
+					}
+				}
+				bool_tert = untouched
+				errors.destroy_error(err)
+			}
+			mut v2_buf := []u8{len: v2_sz}
+			defer { unsafe { v2_buf.free() } }
+			_ = tr.encode_v2_into(mut v2_buf, opts)!
+			lim := simulation.TraceDecodeLimits{
+				max_frame_bytes:   u64(v1_sz) + 64
+				max_entries:       n_entries
+				max_payload_bytes: 32
+				max_tag_bytes:     32
+			}
+			mut dec := simulation.decode_trace(v2_buf, .crc32c, lim)!
+			defer { dec.destroy() }
+			idx := simulation.open_trace_v2_index(v2_buf, .crc32c, lim)!
+			int_out = i64(dec.len())
+			int_sec = i64(idx.checkpoint_count())
+			d1 := tr.digest()!
+			d2 := dec.digest()!
+			ed1 := tr.entries_digest()!
+			ed2 := dec.entries_digest()!
+			rep := tr.verify_replay(&dec, .exact_strict)!
+			bool_out = simulation.digest_equals(d1, d2) && simulation.digest_equals(ed1, ed2)
+				&& rep.matched
+			if _ := tr.encoded_v2_size_bytes(simulation.TraceV2Options{}) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'trace_v2_seek_and_cursor' {
+			n_entries := int(ctx.when_int(case_id, 'int_input')!)
+			cp_iv := int(ctx.when_int(case_id, 'int_arg')!)
+			mut tr := simulation.new_trace(simulation.TraceConfig{
+				build_tag:         'seek-v2'
+				seed:              7
+				rng_algorithm:     .pcg32_v1
+				checksum:          .crc32c
+				max_entries:       n_entries
+				max_payload_bytes: 16
+				max_tag_bytes:     32
+			})!
+			defer { tr.destroy() }
+			p2 := [u8(0x12), 0x34]
+			empty_p := []u8{}
+			defer { unsafe { p2.free() } }
+			for i in 0 .. n_entries {
+				t_ns := if i < 10 {
+					u64(i * 100)
+				} else if i <= 25 {
+					u64(5000)
+				} else {
+					u64(6000 + (i - 26) * 100)
+				}
+				pl := if (i % 3) == 0 { p2 } else { empty_p }
+				_ = tr.record(t_ns, .event_dispatch, u32(i % 4), u32(50 - i), pl)!
+			}
+			opts := simulation.TraceV2Options{
+				checkpoint_interval: cp_iv
+			}
+			sz := tr.encoded_v2_size_bytes(opts)!
+			mut buf := []u8{len: sz}
+			defer { unsafe { buf.free() } }
+			_ = tr.encode_v2_into(mut buf, opts)!
+			lim := simulation.TraceDecodeLimits{
+				max_frame_bytes:   u64(sz) + 64
+				max_entries:       n_entries
+				max_payload_bytes: 16
+				max_tag_bytes:     32
+			}
+			idx := simulation.open_trace_v2_index(buf, .crc32c, lim)!
+			r_dup := idx.seek_time_ns(5000)!
+			r_after := idx.seek_time_ns(5001)!
+			r_end := idx.seek_time_ns(999_999)!
+			int_out = i64(r_dup.index)
+			int_sec = i64(r_after.index)
+			bool_sec = r_end.found
+			mut cur := idx.cursor_at_time_ns(5000)!
+			mut streamed := 0
+			mut all_match := true
+			for {
+				s := cur.next()!
+				if !s.found {
+					break
+				}
+				exp := tr.at(10 + streamed)!
+				if s.index != 10 + streamed || s.entry.seq != exp.seq
+					|| s.entry.time_ns != exp.time_ns || s.entry.kind != exp.kind
+					|| s.entry.actor_id != exp.actor_id || s.entry.code != exp.code
+					|| s.entry.payload.len != exp.payload.len {
+					all_match = false
+				} else {
+					for bi in 0 .. exp.payload.len {
+						if s.entry.payload[bi] != exp.payload[bi] {
+							all_match = false
+						}
+					}
+				}
+				streamed++
+			}
+			int_tert = i64(streamed)
+			bool_out = all_match
+			if _ := idx.entry_at(n_entries) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'trace_v2_corruption' {
+			cp_iv := int(ctx.when_int(case_id, 'int_arg')!)
+			mut tr := simulation.new_trace(simulation.TraceConfig{
+				build_tag:         'corrupt'
+				seed:              55
+				rng_algorithm:     .pcg32_v1
+				checksum:          .crc32c
+				max_entries:       8
+				max_payload_bytes: 16
+				max_tag_bytes:     32
+			})!
+			defer { tr.destroy() }
+			empty_p := []u8{}
+			_ = tr.record(100, .clock_advance, 1, 10, empty_p)!
+			_ = tr.record(200, .event_dispatch, 2, 20, empty_p)!
+			_ = tr.record(300, .fault_triggered, 3, 30, empty_p)!
+			_ = tr.record(400, .state_digest, 4, 40, empty_p)!
+			opts := simulation.TraceV2Options{
+				checkpoint_interval: cp_iv
+			}
+			v2_sz := tr.encoded_v2_size_bytes(opts)!
+			mut v2_buf := []u8{len: v2_sz}
+			defer { unsafe { v2_buf.free() } }
+			_ = tr.encode_v2_into(mut v2_buf, opts)!
+			lim := simulation.TraceDecodeLimits{
+				max_frame_bytes:   4096
+				max_entries:       8
+				max_payload_bytes: 16
+				max_tag_bytes:     32
+			}
+			// 1. Forged checkpoint cp[1].time_ns = 150 (< entry 1's time_ns=200) with valid recomputed CRC32C.
+			inner_len := v2_buf.len - codec.frame_header_bytes - codec.frame_checksum_bytes
+			base_inner := unsafe { v2_buf[codec.frame_header_bytes..codec.frame_header_bytes + inner_len] }
+			meta_off := 26
+			dir_off := 42
+			mut forged_cp := base_inner.clone()
+			drift_write_u64_le(mut forged_cp, dir_off + 16 + 8, 150)
+			f_cp := drift_frame_v2(forged_cp)!
+			if mut bad := simulation.decode_trace(f_cp, .crc32c, lim) {
+				bad.destroy()
+			} else {
+				int_out = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe {
+				forged_cp.free()
+				f_cp.free()
+			}
+			// 2. Non-canonical overlong varint inside chunk.
+			mut ov := []u8{len: 35 + 1 + 16 + 4}
+			ov[0] = `S`
+			ov[1] = `I`
+			ov[2] = `M`
+			ov[3] = `T`
+			ov[4] = 2
+			ov[14] = u8(random.Algorithm.pcg32_v1)
+			drift_write_u32_le(mut ov, 15, 1)
+			ov[19] = `a`
+			drift_write_u32_le(mut ov, 20, 2)
+			drift_write_u32_le(mut ov, 24, 2)
+			drift_write_u32_le(mut ov, 28, 1)
+			drift_write_u32_le(mut ov, 32, 4)
+			drift_write_u64_le(mut ov, 36, 0)
+			drift_write_u64_le(mut ov, 44, 10)
+			ov[52] = 0x01
+			ov[53] = 0x11
+			ov[54] = 0x80
+			ov[55] = 0x00
+			f_ov := drift_frame_v2(ov)!
+			if mut bad := simulation.decode_trace(f_ov, .crc32c, lim) {
+				bad.destroy()
+			} else {
+				int_sec = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe {
+				ov.free()
+				f_ov.free()
+			}
+			// 3. v1 bytes passed to open_trace_v2_index rejected with err_invalid_trace.
+			v1_sz := tr.encoded_size_bytes()!
+			mut v1_buf := []u8{len: v1_sz}
+			_ = tr.encode_into(mut v1_buf)!
+			if _ := simulation.open_trace_v2_index(v1_buf, .crc32c, lim) {
+			} else {
+				int_tert = i64(errors.code_of(err))
+				errors.destroy_error(err)
+			}
+			unsafe { v1_buf.free() }
+			// 4. Forged trailing byte inside chunk.
+			mut trail := []u8{len: base_inner.len + 1}
+			copy(mut trail, base_inner)
+			orig_slen := u32(base_inner[meta_off + 12]) | (u32(base_inner[meta_off + 13]) << 8) | (u32(base_inner[meta_off + 14]) << 16) | (u32(base_inner[meta_off + 15]) << 24)
+			drift_write_u32_le(mut trail, meta_off + 12, orig_slen + 1)
+			trail[base_inner.len] = 0x01
+			f_tr := drift_frame_v2(trail)!
+			if mut bad := simulation.decode_trace(f_tr, .crc32c, lim) {
+				bad.destroy()
+			} else {
+				bool_out = errors.code_of(err) == simulation.err_invalid_trace
+				errors.destroy_error(err)
+			}
+			unsafe {
+				trail.free()
+				f_tr.free()
+			}
+			// 5. Outer CRC32C single-bit flip rejected with err_invalid_trace (.corrupt).
+			v2_buf[v2_buf.len / 2] ^= 0x01
+			if mut bad := simulation.decode_trace(v2_buf, .crc32c, lim) {
+				bad.destroy()
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = cat_name(errors.category_of(err))
+				bool_sec = errors.code_of(err) == simulation.err_invalid_trace
+				errors.destroy_error(err)
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -557,6 +865,9 @@ fn test_simulation_core_contract() ! {
 		'sim-trace-nondet-input-replay-cursor',
 		'sim-zero-value-and-unset-policy-rejected',
 		'sim-sha256-nist-reference-vectors',
+		'sim-trace-v2-delta-roundtrip-and-digest-parity',
+		'sim-trace-v2-seek-index-and-cursor',
+		'sim-trace-v2-corruption-fail-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'simulation-core'

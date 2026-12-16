@@ -11,7 +11,20 @@ import x.json2
 struct DriftDesLog {
 mut:
 	tags       []string
+	seqs       []u64
+	times      []u64
+	prios      []i32
 	target_rev u64
+}
+
+fn drift_des_order_cb(self voidptr, mut sim engine.Simulation, ev engine.EventView) ! {
+	unsafe {
+		mut log := &DriftDesLog(self)
+		log.seqs << ev.seq
+		log.times << ev.time_ns
+		log.prios << ev.priority
+		_ = sim.now_ns()
+	}
 }
 
 fn drift_des_cb(self voidptr, mut sim engine.Simulation, ev engine.EventView) ! {
@@ -421,6 +434,118 @@ fn run_simulation_engine_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'des_dary_ties_rebuild' {
+			total_live := int(ctx.when_int(case_id, 'int_input')!)
+			max_ev := int(ctx.when_int(case_id, 'int_limit')!)
+			empty_p := []u8{}
+			mut bg := bctx.background()
+			mut prio_ok := true
+			mut fifo_ok := true
+			mut peek_ok := true
+			mut total_dispatched := 0
+			// Test both .priority_then_fifo and .fifo_only with colliding timestamps,
+			// forced tombstone compaction (Floyd O(N) rebuild), and strict order verification.
+			for p_idx in 0 .. 2 {
+				pol := if p_idx == 0 {
+					engine.TieBreakPolicy.priority_then_fifo
+				} else {
+					engine.TieBreakPolicy.fifo_only
+				}
+				mut sim := engine.new_simulation(engine.EngineConfig{
+					seed:              48
+					rng_algorithm:     .pcg32_v1
+					initial_time_ns:   0
+					max_events:        max_ev
+					max_payload_bytes: 16
+					tie_break_policy:  pol
+				})!
+				defer { sim.destroy() }
+				// Keep per_pol competing live events (with colliding timestamps and priorities)
+				// alive ACROSS forced tombstone compaction so Floyd O(N) heapify() actually
+				// rebuilds a nontrivial multi-level 4-ary heap before dispatch verification!
+				per_pol := total_live / 2
+				sent := sim.schedule(engine.EventSpec{ time_ns: 0, priority: -9, payload: empty_p })!
+				for i in 0 .. per_pol - 2 {
+					t_ns := if (i % 2) == 0 { u64(200) } else { u64(100) }
+					pr := i32(3 - (i % 4))
+					_ = sim.schedule(engine.EventSpec{
+						time_ns:  t_ns
+						priority: pr
+						payload:  empty_p
+					})!
+				}
+				// Schedule+cancel 40 future tombstones while per_pol - 1 live events stay queued,
+				// forcing compact_heap() -> EventHeap.heapify() over all live events.
+				for i in 0 .. 40 {
+					h := sim.schedule(engine.EventSpec{
+						time_ns:  u64(500 + (i & 3) * 100)
+						priority: i32((i % 3) - 1)
+						payload:  empty_p
+					})!
+					_ = sim.cancel(h)!
+				}
+				compacted := sim.stats().compactions > 0
+				_ = sim.cancel(sent)!
+				// Add final 2 colliding events so total live events == per_pol (half at t=100, half at t=200).
+				_ = sim.schedule(engine.EventSpec{ time_ns: 200, priority: 3, payload: empty_p })!
+				_ = sim.schedule(engine.EventSpec{ time_ns: 100, priority: 2, payload: empty_p })!
+				mut log := DriftDesLog{
+					seqs:  []u64{cap: per_pol}
+					times: []u64{cap: per_pol}
+					prios: []i32{cap: per_pol}
+				}
+				defer {
+					unsafe {
+						log.seqs.free()
+						log.times.free()
+						log.prios.free()
+					}
+				}
+				mdl := engine.new_model_ref(voidptr(&log), drift_des_order_cb)!
+				for i in 0 .. per_pol {
+					nt := sim.next_event_ns() or { u64(max_u64) }
+					exp_t := if i < per_pol / 2 { u64(100) } else { u64(200) }
+					if nt != exp_t {
+						peek_ok = false
+					}
+					st := sim.step(mut bg, mdl)!
+					if st != .dispatched {
+						peek_ok = false
+					}
+					total_dispatched++
+				}
+				if sim.next_event_ns() != none {
+					peek_ok = false
+				}
+				mut ordered := compacted && log.seqs.len == per_pol
+				for i in 1 .. log.seqs.len {
+					if log.times[i] < log.times[i - 1] {
+						ordered = false
+					} else if log.times[i] == log.times[i - 1] {
+						if pol == .priority_then_fifo {
+							if log.prios[i] < log.prios[i - 1]
+								|| (log.prios[i] == log.prios[i - 1] && log.seqs[i] <= log.seqs[i - 1]) {
+								ordered = false
+							}
+						} else {
+							if log.seqs[i] <= log.seqs[i - 1] {
+								ordered = false
+							}
+						}
+					}
+				}
+				if p_idx == 0 {
+					prio_ok = ordered
+				} else {
+					fifo_ok = ordered
+				}
+			}
+			ok = true
+			int_out = i64(total_dispatched)
+			bool_out = prio_ok
+			bool_sec = fifo_ok
+			bool_tert = peek_ok
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -472,6 +597,7 @@ fn test_simulation_engine_contract() ! {
 		'engine-integrator-velocity-verlet-symplectic-energy-and-reversibility',
 		'engine-integrator-nan-inf-and-stability-atomic',
 		'engine-zero-value-and-unset-policy-rejected',
+		'engine-des-dary-heap-ties-and-rebuild',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'simulation-engine'
