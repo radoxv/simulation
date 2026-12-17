@@ -35,10 +35,13 @@ value:
      `bctx.Cancel`, or `tasks.schedule.WheelScheduler` referencing that
      `MonotonicClockRef` has been closed/destroyed.
 2. **`TraceReplayCursor` & `*View` structs (`TraceEntryView`, `EventView`, `StepSampleView`, `ReceiptView`):**
-   - `TraceReplayCursor` stores `(trace_id, expected_len, pos)` with zero raw
-     `&Trace` pointers; callers pass `&trace` on each `next` /
-     `next_nondet_input_into` call, catching cross-trace or mutation-during-replay
-     mismatches cleanly.
+   - `TraceReplayCursor` stores `(trace_id, expected_gen, expected_len, pos)` with
+     zero raw `&Trace` pointers, where `trace_id` is assigned atomically via
+     `base.clock`'s lock-free `sync.stdatomic` domain-ID counter (process-global,
+     thread-safe across concurrent `new_trace`/`decode_trace` calls, and immune to
+     allocator address reuse after `destroy()`). Callers pass `&trace` on each
+     `next` / `next_nondet_input_into` call, catching cross-trace or
+     mutation-during-replay mismatches cleanly.
    - `*View` structs borrow slices/strings from their owning container and are
      invalidated on any subsequent mutation or `destroy()` of the owner.
    - **Exception for DES `EventView` during `ModelRef` dispatch:** before

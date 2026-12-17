@@ -4,7 +4,18 @@ All notable changes to `radoxv/simulation` are documented in this file.
 
 ## [Unreleased]
 
-- No unreleased changes since `0.2.0`.
+- `simulation` (`fault.v`, `trace.v`, `trace_v2.v`, `adapters.v`, `sim.v`):
+  - Enforced `memory.check_array_metadata_cap` in `FaultInjectorConfig.validate`, `TraceConfig.validate`, `TraceDecodeLimits.validate`, `NetConfig.validate`, and `DiskConfig.validate` to fail closed with `err_invalid_config` (`240001`) before oversized slice allocations.
+  - Replaced pointer-derived `Trace` IDs with a thread-safe, atomically allocated non-repeating `trace_id` (via `base.clock`'s lock-free `sync.stdatomic` CAS counter) across `new_trace` and v1/v2 `decode_trace`, preventing stale `TraceReplayCursor` collisions under allocator address reuse or concurrent trace construction; validated UTF-8 `build_tag` in `TraceConfig.validate`, v1 `decode_trace`, and v2 `open_trace_v2_index`/`decode_trace`.
+  - Wrapped `SimNet.send` and `SimNet.try_deliver` timestamp overflow errors into `simulation.err_overflow` (`240005`) with full RNG/fault rollback.
+  - Hardened `Sim.run` and `Sim.advance_clock*` to preflight same-domain context deadlines (`next_t >= deadline`) and `max_virtual_time_ns` atomically (both for `step_advance_ns > 0` and callback-driven clock advances) and halt immediately when `destroy()` is called from inside `step_fn`.
+- `simulation.engine` (`engine/engine.v`, `engine/integrator.v`):
+  - Enforced `memory.check_array_metadata_cap` in `EngineConfig.validate`, wrapped SI unit conversion overflow errors in `schedule_after_quantity` (`err_overflow`, `241008`) and `step_quantity_into` (`err_nan_or_inf`, `241009`), and rejected negative subnormal non-affine SI delays before conversion underflow.
+  - Checked `ctx.check()` after the dispatch loop in `Simulation.advance` / `advance_traced` before advancing virtual time to `until_ns`, and checked `max_dispatch` exhaustion before testing the next un-dispatched event's prospective deadline.
+  - Preserved bit-exact normal-range `Integrator` results while guarding Velocity Verlet (`half_dt2 * a0`, `half_dt * (a0 + a1)`) and subnormal RK4 increments against avoidable intermediate overflow/underflow.
+- `simulation.robotics_sim` (`robotics_sim/robotics_sim.v`, `robotics_sim/providers.v`):
+  - Validated UTF-8 metadata in `SimToRealGap.validate`, `ScenarioConfig.validate`, `ProviderInfo.validate`, and `Receipt.verify`, enforced finite total scenario duration (`f64(step_count) * dt_s`), and enforced `rng_algorithm != .unset` and `dt_s <= max_dt_s` (both scenario and provider gaps) in `Receipt.verify`.
+  - Hardened `PointMassProvider` and `DiffDriveProvider` to fail closed with `err_nan_or_inf` on non-finite controls/initial states/perturbed wheel speeds (never silently clamping `±Inf`), roll back `DiffDriveProvider` RNG atomically on step failure, and guard extreme-magnitude/subnormal arithmetic without altering normal-range bit parity.
 
 ## 0.2.0
 

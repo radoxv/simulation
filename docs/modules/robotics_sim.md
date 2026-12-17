@@ -26,11 +26,11 @@ providers.
 
 ### 1. `Scenario` & `SimToRealGap` (`robotics_sim/robotics_sim.v`)
 
-- `ScenarioConfig` (with `.validate() !`): `scenario_id`, `model_name`,
+- `ScenarioConfig` (with `.validate() !`): valid UTF-8 `scenario_id`, `model_name`,
   `model_version`, `seed`, `rng_algorithm`, `dt` (`kernels.units.Quantity` with
-  time dimension, `> 0` seconds and `<= sim_to_real_gap.max_dt_s`),
-  `step_count > 0`, `initial_state` (finite `[]f64`), `control_dim >= 0`,
-  `input_mode` (`InputMode`: `.unset`, `.constant_per_step`,
+  time dimension, `> 0` seconds, `<= sim_to_real_gap.max_dt_s`, and finite total
+  duration `f64(step_count) * dt_s`), `step_count > 0`, `initial_state` (finite `[]f64`),
+  `control_dim >= 0`, `input_mode` (`InputMode`: `.unset`, `.constant_per_step`,
   `.per_step_trajectory`; empty `control_inputs` valid when `control_dim == 0`
   under both modes), `control_inputs` (finite `[]f64`), and `sim_to_real_gap`.
 - `Scenario` owns cloned strings/slices, keeps state/control immutable via
@@ -70,9 +70,10 @@ providers.
 - `Receipt`: private owned storage with zero-allocation `view() ReceiptView`,
   capturing BOTH `scenario_gap` and `provider_gap` plus `provider_config_digest`.
   `verify() !` enforces `status == .succeeded`, `safety_claim == .no_safety_claim`,
-  `steps_completed > 0`, finite `dt_s > 0`, valid gaps, and canonical SHA-256
-  `receipt_digest` (tag `"RSMT-RECEIPT-V1"` over all fields excluding
-  `receipt_digest` itself).
+  `rng_algorithm != .unset`, `steps_completed > 0`, finite `dt_s > 0`,
+  `dt_s <= max_dt_s` on both gaps, finite `f64(steps_completed) * dt_s`, valid
+  UTF-8 metadata, valid gaps, and canonical SHA-256 `receipt_digest`
+  (tag `"RSMT-RECEIPT-V1"` over all fields excluding `receipt_digest` itself).
 - `encoded_size_bytes(checksum)`, `encode_into(mut dst, checksum)`, and
   `decode_receipt(src, checksum, max_bytes)` require `checksum == .crc32c` for
   v1 `RSMT` framing and reject trailing bytes or tampered fields with

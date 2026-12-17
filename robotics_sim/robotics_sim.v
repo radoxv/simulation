@@ -9,6 +9,7 @@ import base.context as bctx
 import base.errors
 import codec
 import kernels
+import kernels.bytes
 import kernels.numeric
 import kernels.random
 import kernels.units
@@ -104,12 +105,25 @@ pub:
 	known_unmodeled_effects string
 }
 
+fn is_valid_utf8_str(s string) bool {
+	if s == '' {
+		return true
+	}
+	s_bytes := unsafe { s.str.vbytes(s.len) }
+	bytes.validate_utf8(s_bytes) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return true
+}
+
 // validate verifies that all gap enums are non-unset, max_dt_s is positive finite, and
-// known_unmodeled_effects is non-empty (max 512 bytes).
+// known_unmodeled_effects is non-empty valid UTF-8 (max 512 bytes).
 pub fn (g SimToRealGap) validate() ! {
 	if g.contact_model == .unset || g.actuation_model == .unset || g.sensor_noise_model == .unset
 		|| math.is_nan(g.max_dt_s) || math.is_inf(g.max_dt_s, 0) || g.max_dt_s <= 0.0
-		|| g.known_unmodeled_effects == '' || g.known_unmodeled_effects.len > 512 {
+		|| g.known_unmodeled_effects == '' || g.known_unmodeled_effects.len > 512
+		|| !is_valid_utf8_str(g.known_unmodeled_effects) {
 		return errors.new_literal(err_invalid_gap, .invalid_input, 'invalid sim-to-real gap disclosure')
 	}
 }
@@ -132,13 +146,14 @@ pub:
 	sim_to_real_gap SimToRealGap
 }
 
-// validate checks metadata, SI time dimension on dt, finite state/control vectors,
+// validate checks UTF-8 metadata, SI time dimension on dt, finite state/control vectors,
 // matching control_inputs length for input_mode, and valid sim_to_real_gap.
 pub fn (c ScenarioConfig) validate() ! {
-	if c.scenario_id == '' || c.scenario_id.len > 256 || c.model_name == ''
-		|| c.model_name.len > 256 || c.model_version == '' || c.model_version.len > 256
-		|| c.rng_algorithm == .unset || c.step_count == 0 || c.initial_state.len == 0
-		|| c.control_dim < 0 || c.input_mode == .unset {
+	if c.scenario_id == '' || c.scenario_id.len > 256 || !is_valid_utf8_str(c.scenario_id)
+		|| c.model_name == '' || c.model_name.len > 256 || !is_valid_utf8_str(c.model_name)
+		|| c.model_version == '' || c.model_version.len > 256
+		|| !is_valid_utf8_str(c.model_version) || c.rng_algorithm == .unset || c.step_count == 0
+		|| c.initial_state.len == 0 || c.control_dim < 0 || c.input_mode == .unset {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'invalid scenario config')
 	}
 	c.sim_to_real_gap.validate()!
@@ -152,6 +167,9 @@ pub fn (c ScenarioConfig) validate() ! {
 	dt_s := dt_q.value()
 	if math.is_nan(dt_s) || math.is_inf(dt_s, 0) || dt_s <= 0.0 || dt_s > c.sim_to_real_gap.max_dt_s {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'scenario dt must be positive finite and <= gap.max_dt_s')
+	}
+	if !math.is_finite(f64(c.step_count) * dt_s) {
+		return errors.new_literal(err_invalid_scenario, .invalid_input, 'scenario total duration overflows f64')
 	}
 	for v in c.initial_state {
 		if math.is_nan(v) || math.is_inf(v, 0) {
@@ -520,10 +538,11 @@ pub:
 	sim_to_real_gap        SimToRealGap
 }
 
-// validate checks provider metadata, positive state_dim, non-negative control_dim, and gap.
+// validate checks UTF-8 provider metadata, positive state_dim, non-negative control_dim, and gap.
 pub fn (p ProviderInfo) validate() ! {
-	if p.provider_name == '' || p.provider_name.len > 256 || p.provider_version == ''
-		|| p.provider_version.len > 256 || p.state_dim <= 0 || p.control_dim < 0 {
+	if p.provider_name == '' || p.provider_name.len > 256 || !is_valid_utf8_str(p.provider_name)
+		|| p.provider_version == '' || p.provider_version.len > 256
+		|| !is_valid_utf8_str(p.provider_version) || p.state_dim <= 0 || p.control_dim < 0 {
 		return errors.new_literal(err_invalid_provider, .invalid_input, 'invalid provider info')
 	}
 	p.sim_to_real_gap.validate()!
@@ -858,17 +877,20 @@ fn (r &Receipt) payload_size() !int {
 }
 
 // verify recomputes r's canonical SHA-256 receipt_digest and verifies status == .succeeded,
-// safety_claim == .no_safety_claim, positive steps_completed, finite positive dt_s, valid
-// scenario_gap and provider_gap disclosures, and exact receipt_digest match.
+// safety_claim == .no_safety_claim, positive steps_completed, finite positive dt_s <= both
+// gap max_dt_s bounds, valid UTF-8 metadata, valid scenario_gap and provider_gap disclosures,
+// and exact receipt_digest match.
 pub fn (r &Receipt) verify() ! {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized receipt')
 	}
-	if r.status_val != .succeeded || r.safety_val != .no_safety_claim || r.steps_done == 0
-		|| math.is_nan(r.dt_sec) || math.is_inf(r.dt_sec, 0) || r.dt_sec <= 0.0
-		|| r.scen_id == '' || r.scen_id.len > 256 || r.mdl_name == '' || r.mdl_name.len > 256
-		|| r.mdl_ver == '' || r.mdl_ver.len > 256 || r.prov_name == '' || r.prov_name.len > 256
-		|| r.prov_ver == '' || r.prov_ver.len > 256 {
+	if r.status_val != .succeeded || r.safety_val != .no_safety_claim || r.rng_algo == .unset
+		|| r.steps_done == 0 || math.is_nan(r.dt_sec) || math.is_inf(r.dt_sec, 0) || r.dt_sec <= 0.0
+		|| r.scen_id == '' || r.scen_id.len > 256 || !is_valid_utf8_str(r.scen_id)
+		|| r.mdl_name == '' || r.mdl_name.len > 256 || !is_valid_utf8_str(r.mdl_name)
+		|| r.mdl_ver == '' || r.mdl_ver.len > 256 || !is_valid_utf8_str(r.mdl_ver)
+		|| r.prov_name == '' || r.prov_name.len > 256 || !is_valid_utf8_str(r.prov_name)
+		|| r.prov_ver == '' || r.prov_ver.len > 256 || !is_valid_utf8_str(r.prov_ver) {
 		return errors.new_literal(err_invalid_receipt, .corrupt, 'invalid receipt metadata or status')
 	}
 	r.scen_gap.validate() or {
@@ -878,6 +900,12 @@ pub fn (r &Receipt) verify() ! {
 	r.prov_gap.validate() or {
 		errors.destroy_error(err)
 		return errors.new_literal(err_invalid_receipt, .corrupt, 'invalid provider gap in receipt')
+	}
+	if r.dt_sec > r.scen_gap.max_dt_s || r.dt_sec > r.prov_gap.max_dt_s {
+		return errors.new_literal(err_invalid_receipt, .corrupt, 'receipt dt_s exceeds declared gap max_dt_s')
+	}
+	if !math.is_finite(f64(r.steps_done) * r.dt_sec) {
+		return errors.new_literal(err_invalid_receipt, .corrupt, 'receipt total duration overflows f64')
 	}
 	expected := compute_receipt_digest(r.scen_id, r.mdl_name, r.mdl_ver, r.prov_name, r.prov_ver,
 		words_to_digest(r.prov_cfg_digest), r.seed_val, r.rng_algo, r.dt_sec, r.steps_done,

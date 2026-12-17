@@ -245,13 +245,100 @@ pub fn (mut ig Integrator) step_into(state []f64, t f64, dt f64, mut dst []f64, 
 	deriv(next_t, ig.tmp, mut ig.k4, user_data)!
 	check_all_finite(ig.k4)!
 	for i in 0 .. dim {
-		// Multiply dt*k before dividing by 6/3 so subnormal dt does not underflow dt/6
-		// and large derivatives do not overflow k1+2*k2+2*k3+k4 prematurely.
-		inc := (dt * ig.k1[i]) / 6.0 + (dt * ig.k2[i]) / 3.0 + (dt * ig.k3[i]) / 3.0 +
-			(dt * ig.k4[i]) / 6.0
-		ig.tmp[i] = state[i] + inc
+		ig.tmp[i] = state[i] + rk4_weighted_inc(dt, ig.k1[i], ig.k2[i], ig.k3[i], ig.k4[i])
 	}
 	return ig.finalize_step(state, next_t, mut dst, 4)
+}
+
+const f64_min_normal = 2.2250738585072014e-308
+
+@[inline]
+fn rk4_weighted_inc(dt f64, k1 f64, k2 f64, k3 f64, k4 f64) f64 {
+	p1 := dt * k1
+	p2 := dt * k2
+	p3 := dt * k3
+	p4 := dt * k4
+	sub_thresh := 6.0 * f64_min_normal
+	// Fast path: every non-zero dt*k stays normal after dividing by 6 -> bit-exact legacy result.
+	if (p1 == 0.0 || math.abs(p1) >= sub_thresh) && (p2 == 0.0 || math.abs(p2) >= sub_thresh)
+		&& (p3 == 0.0 || math.abs(p3) >= sub_thresh) && (p4 == 0.0 || math.abs(p4) >= sub_thresh)
+		&& math.is_finite(p1) && math.is_finite(p2) && math.is_finite(p3) && math.is_finite(p4) {
+		return p1 / 6.0 + p2 / 3.0 + p3 / 3.0 + p4 / 6.0
+	}
+	// Prefer summing derivatives first so tiny dt does not discard mixed subnormal dt*k_i terms.
+	k_sum := k1 + 2.0 * k2 + 2.0 * k3 + k4
+	if math.is_finite(k_sum) {
+		if k_sum == 0.0 {
+			return 0.0
+		}
+		if math.abs(k_sum) >= sub_thresh {
+			res := dt * (k_sum / 6.0)
+			if math.is_finite(res) {
+				return res
+			}
+		} else {
+			// Subnormal k_sum: shift exponent up by 54 bits before /6 and *dt to avoid rounding loss.
+			scaled := dt * (math.ldexp(k_sum, 54) / 6.0)
+			if math.is_finite(scaled) {
+				return math.ldexp(scaled, -54)
+			}
+		}
+	}
+	p_sum := p1 + 2.0 * p2 + 2.0 * p3 + p4
+	if math.is_finite(p_sum) {
+		return p_sum / 6.0
+	}
+	return p1 / 6.0 + p2 / 3.0 + p3 / 3.0 + p4 / 6.0
+}
+
+@[inline]
+fn verlet_pos_accel_term(dt f64, half_dt2 f64, a0 f64) f64 {
+	// Fast path: normal finite half_dt2 -> bit-exact legacy expression (including -0.0 sign).
+	if math.is_finite(half_dt2) && half_dt2 >= f64_min_normal {
+		term := half_dt2 * a0
+		if math.is_finite(term) {
+			return term
+		}
+	}
+	if a0 == 0.0 {
+		return a0
+	}
+	dt_a0 := dt * a0
+	if math.is_finite(dt_a0) && math.abs(dt_a0) >= f64_min_normal {
+		half_dt := 0.5 * dt
+		if half_dt >= f64_min_normal {
+			return half_dt * dt_a0
+		}
+		return (0.5 * dt_a0) * dt
+	}
+	return half_dt2 * a0
+}
+
+@[inline]
+fn verlet_vel_accel_term(dt f64, half_dt f64, a0 f64, a1 f64) f64 {
+	a_sum := a0 + a1
+	// Fast path: finite a_sum and normal half_dt -> bit-exact legacy expression.
+	if math.is_finite(a_sum) && half_dt >= f64_min_normal {
+		term := half_dt * a_sum
+		if math.is_finite(term) {
+			return term
+		}
+	}
+	if half_dt >= f64_min_normal {
+		t0 := half_dt * a0
+		t1 := half_dt * a1
+		if math.is_finite(t0) && math.is_finite(t1) {
+			return t0 + t1
+		}
+	}
+	// Subnormal half_dt (< f64_min_normal): avoid rounding 0.5*dt before multiplying.
+	if math.is_finite(a_sum) {
+		if math.abs(a_sum) >= 2.0 * f64_min_normal {
+			return dt * (0.5 * a_sum)
+		}
+		return 0.5 * (dt * a_sum)
+	}
+	return dt * (0.5 * a0 + 0.5 * a1)
 }
 
 // step_hamiltonian_into advances a separable Hamiltonian state [q..., v...] at time t by dt
@@ -287,7 +374,7 @@ pub fn (mut ig Integrator) step_hamiltonian_into(state []f64, t f64, dt f64, mut
 	check_all_finite(ig.a0)!
 	half_dt2 := 0.5 * dt * dt
 	for i in 0 .. half {
-		ig.q_tmp[i] = q[i] + dt * v[i] + half_dt2 * ig.a0[i]
+		ig.q_tmp[i] = q[i] + dt * v[i] + verlet_pos_accel_term(dt, half_dt2, ig.a0[i])
 	}
 	check_all_finite(ig.q_tmp)!
 	accel(next_t, ig.q_tmp, mut ig.a1, user_data)!
@@ -295,7 +382,7 @@ pub fn (mut ig Integrator) step_hamiltonian_into(state []f64, t f64, dt f64, mut
 	half_dt := 0.5 * dt
 	for i in 0 .. half {
 		ig.tmp[i] = ig.q_tmp[i]
-		ig.tmp[half + i] = v[i] + half_dt * (ig.a0[i] + ig.a1[i])
+		ig.tmp[half + i] = v[i] + verlet_vel_accel_term(dt, half_dt, ig.a0[i], ig.a1[i])
 	}
 	return ig.finalize_step(state, next_t, mut dst, 2)
 }
@@ -311,8 +398,14 @@ pub fn (mut ig Integrator) step_quantity_into(state []f64, t units.Quantity, dt 
 		|| !dt.unit().dimension().equals(sec_unit.dimension()) {
 		return errors.new_literal(err_unit_mismatch, .invalid_input, 't and dt must have SI time dimension')
 	}
-	t_s := t.convert(sec_unit)!
-	dt_s := dt.convert(sec_unit)!
+	t_s := t.convert(sec_unit) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 't quantity conversion overflow')
+	}
+	dt_s := dt.convert(sec_unit) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'dt quantity conversion overflow')
+	}
 	return ig.step_into(state, t_s.value(), dt_s.value(), mut dst, deriv, user_data)
 }
 

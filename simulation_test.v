@@ -2399,3 +2399,913 @@ fn test_trace_v2_corruption_and_forged_checkpoints_fail_closed() {
 	}
 	expect_v2_chunk_err(valid_frame, tight_lim, simulation.err_limit_exceeded)
 }
+
+fn count_step_fn(mut _ simulation.Sim, _ u64, user_data voidptr) !simulation.StepControl {
+	unsafe {
+		mut hits := &int(user_data)
+		*hits = *hits + 1
+	}
+	return .continue_sim
+}
+
+fn destroy_continue_step_fn(mut sim simulation.Sim, _ u64, user_data voidptr) !simulation.StepControl {
+	unsafe {
+		mut hits := &int(user_data)
+		*hits = *hits + 1
+	}
+	sim.destroy()
+	return .continue_sim
+}
+
+fn test_hardening_sim_run_deadline_precheck_and_deferred_destroy_continue() {
+	// B4a: Sim.run must check same-clock deadline against next_t = now + step_advance_ns
+	// BEFORE advancing VirtualClock or running step_fn past the deadline.
+	mut sim := simulation.new_sim(make_base_sim_config(42, .disabled, .disabled)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		sim.destroy()
+	}
+	msrc := sim.clock_monotonic_source() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut root_ctx := bctx.background_with_clock(msrc) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		root_ctx.destroy()
+	}
+	mut dl_ctx, mut dl_cancel := bctx.with_deadline_bounded(mut root_ctx, 150, 4, 4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		dl_cancel.close()
+		dl_ctx.destroy()
+	}
+	mut hits := 0
+	if _ := sim.run(mut dl_ctx, simulation.SimRunOptions{
+		max_steps:           2
+		max_virtual_time_ns: 1000
+		step_advance_ns:     100
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, count_step_fn, unsafe { nil }, unsafe { nil }, voidptr(&hits)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_deadline_exceeded
+		assert errors.category_of(err) == .timeout
+		errors.destroy_error(err)
+	}
+	// Step 0 ran at t=100 (< 150); step 1 would advance to t=200 >= 150 and must be rejected atomically!
+	assert hits == 1 && sim.now_ns() == 100
+
+	// B4b: Calling sim.destroy() inside step_fn and returning .continue_sim must halt immediately.
+	mut dsim := unsafe { &simulation.Sim(vcalloc(int(sizeof(simulation.Sim)))) }
+	if dsim == unsafe { nil } {
+		assert false
+		return
+	}
+	defer {
+		dsim.destroy()
+		unsafe {
+			free(dsim)
+		}
+	}
+	unsafe {
+		*dsim = simulation.new_sim(make_base_sim_config(43, .disabled, .disabled)) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	mut bg := bctx.background()
+	mut dhits := 0
+	rep := dsim.run(mut bg, simulation.SimRunOptions{
+		max_steps:           5
+		max_virtual_time_ns: 1000
+		step_advance_ns:     10
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, destroy_continue_step_fn, unsafe { nil }, unsafe { nil }, voidptr(&dhits)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert dhits == 1 && rep.steps_executed == 1 && rep.stopped_early && !dsim.is_initialized()
+}
+
+fn test_hardening_config_array_cap_bounds_and_net_overflow_code() {
+	// B6: Unrepresentable array capacities must fail closed at validate() with err_invalid_config.
+	if _ := (simulation.FaultInjectorConfig{
+		max_rules:         max_int
+		max_custom_points: 0
+		max_tag_bytes:     16
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (simulation.FaultInjectorConfig{
+		max_rules:         4
+		max_custom_points: max_int
+		max_tag_bytes:     16
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (simulation.TraceConfig{
+		build_tag:         'cap'
+		seed:              1
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       max_int
+		max_payload_bytes: 16
+		max_tag_bytes:     16
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (simulation.TraceDecodeLimits{
+		max_frame_bytes:   1024
+		max_entries:       max_int
+		max_payload_bytes: 16
+		max_tag_bytes:     16
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (simulation.NetConfig{
+		node_count:        2
+		max_in_flight:     max_int
+		max_payload_bytes: 16
+		base_latency_ns:   0
+		max_jitter_ns:     0
+		delivery_order:    .fifo_per_link
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := (simulation.DiskConfig{
+		sector_size:        64
+		sector_count:       4
+		max_pending_writes: max_int
+		crash_policy:       .drop_all_unflushed
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// B7: SimNet.send and SimNet.try_deliver timestamp overflows must return simulation.err_overflow (240005).
+	mut net := simulation.new_sim_net(simulation.NetConfig{
+		node_count:        2
+		max_in_flight:     4
+		max_payload_bytes: 16
+		base_latency_ns:   10
+		max_jitter_ns:     0
+		delivery_order:    .timestamp_stable
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		net.destroy()
+	}
+	mut rng := unsafe { &random.Rng(vcalloc(int(sizeof(random.Rng)))) }
+	mut frng := unsafe { &random.Rng(vcalloc(int(sizeof(random.Rng)))) }
+	if rng == unsafe { nil } || frng == unsafe { nil } {
+		unsafe {
+			if rng != nil {
+				free(rng)
+			}
+			if frng != nil {
+				free(frng)
+			}
+		}
+		assert false
+		return
+	}
+	defer {
+		unsafe {
+			free(rng)
+			free(frng)
+		}
+	}
+	unsafe {
+		*rng = random.seeded(random.seed_from_u64(7), .pcg32_v1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		*frng = random.seeded(random.seed_from_u64(8), .pcg32_v1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	mut fi := simulation.new_fault_injector(simulation.FaultInjectorConfig{
+		max_rules:         4
+		max_custom_points: 0
+		max_tag_bytes:     16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		fi.destroy()
+	}
+	mut tr := make_test_trace(7, 'net-ov', 8, 64)
+	defer {
+		tr.destroy()
+	}
+	msg := [u8(1)]
+	defer {
+		unsafe { msg.free() }
+	}
+	if _ := net.send(0, 1, max_u64 - 5, msg, mut rng, mut frng, mut fi, mut tr) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_overflow
+		errors.destroy_error(err)
+	}
+	assert net.in_flight() == 0 && tr.len() == 0
+
+	// Enqueue packet at max_u64 - 15 (deliver_ns = max_u64 - 5), then trigger .delay fault with delay_ns = 10 -> overflow!
+	_ = net.send(0, 1, max_u64 - 15, msg, mut rng, mut frng, mut fi, mut tr) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	fi.inject(simulation.FaultRule{
+		rule_id:         1
+		point:           .network_deliver
+		kind:            .delay
+		schedule:        .always
+		delay_ns:        10
+		max_activations: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if mut pkt, _ := net.try_deliver(max_u64 - 5, mut rng, mut frng, mut fi, mut tr) {
+		pkt.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_overflow
+		errors.destroy_error(err)
+	}
+	assert fi.total_activations() == 0 && net.in_flight() == 1
+}
+
+fn manual_adv_beyond_dl_step(mut sim simulation.Sim, _ u64, _ voidptr) !simulation.StepControl {
+	_ = sim.advance_clock_ns(80)!
+	return .stop_reached
+}
+
+fn manual_adv_beyond_max_step(mut sim simulation.Sim, _ u64, _ voidptr) !simulation.StepControl {
+	_ = sim.advance_clock_ns(120)!
+	return .stop_reached
+}
+
+fn manual_adv_to_beyond_max_step(mut sim simulation.Sim, _ u64, _ voidptr) !simulation.StepControl {
+	_ = sim.advance_clock_to_ns(101)!
+	return .stop_reached
+}
+
+fn manual_adv_exact_max_step(mut sim simulation.Sim, _ u64, _ voidptr) !simulation.StepControl {
+	_ = sim.advance_clock_ns(100)!
+	return .continue_sim
+}
+
+fn noop_safety_check(_ &simulation.Sim, _ voidptr) ! {}
+
+fn always_live_check(_ &simulation.Sim, _ voidptr) bool {
+	return true
+}
+
+fn test_hardening_r2_sim_run_bounds_exact_deadline_and_manual_clock() {
+	// Rev M2 / Adv: exact deadline equality next_t == deadline must fail closed with err_deadline_exceeded.
+	mut sim_eq := simulation.new_sim(make_base_sim_config(50, .disabled, .disabled)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { sim_eq.destroy() }
+	msrc_eq := sim_eq.clock_monotonic_source() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut rctx_eq := bctx.background_with_clock(msrc_eq) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { rctx_eq.destroy() }
+	mut dl_eq, mut dlc_eq := bctx.with_deadline_bounded(mut rctx_eq, 100, 4, 4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		dlc_eq.close()
+		dl_eq.destroy()
+	}
+	mut eq_hits := 0
+	if _ := sim_eq.run(mut dl_eq, simulation.SimRunOptions{
+		max_steps:           2
+		max_virtual_time_ns: 1000
+		step_advance_ns:     100
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, count_step_fn, unsafe { nil }, unsafe { nil }, voidptr(&eq_hits)) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert eq_hits == 0 && sim_eq.now_ns() == 0 && sim_eq.trace_len() == 0
+
+	// Adv H2: callback-driven advance_clock* with step_advance_ns == 0 must enforce same-domain
+	// deadline AND max_virtual_time_ns atomically without mutating clock or trace.
+	mut sim_m := simulation.new_sim(make_base_sim_config(51, .disabled, .disabled)) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { sim_m.destroy() }
+	msrc_m := sim_m.clock_monotonic_source() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut rctx_m := bctx.background_with_clock(msrc_m) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { rctx_m.destroy() }
+	mut dl_m, mut dlc_m := bctx.with_deadline_bounded(mut rctx_m, 80, 4, 4) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		dlc_m.close()
+		dl_m.destroy()
+	}
+	if _ := sim_m.run(mut dl_m, simulation.SimRunOptions{
+		max_steps:           2
+		max_virtual_time_ns: 100
+		step_advance_ns:     0
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, manual_adv_beyond_dl_step, unsafe { nil }, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_deadline_exceeded
+		errors.destroy_error(err)
+	}
+	assert sim_m.now_ns() == 0 && sim_m.trace_len() == 0
+
+	mut bg := bctx.background()
+	if _ := sim_m.run(mut bg, simulation.SimRunOptions{
+		max_steps:           2
+		max_virtual_time_ns: 100
+		step_advance_ns:     0
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, manual_adv_beyond_max_step, unsafe { nil }, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert sim_m.now_ns() == 0 && sim_m.trace_len() == 0
+
+	if _ := sim_m.run(mut bg, simulation.SimRunOptions{
+		max_steps:           2
+		max_virtual_time_ns: 100
+		step_advance_ns:     0
+		safety_policy:       .none
+		liveness_policy:     .none
+	}, manual_adv_to_beyond_max_step, unsafe { nil }, unsafe { nil }, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_limit_exceeded
+		errors.destroy_error(err)
+	}
+	assert sim_m.now_ns() == 0 && sim_m.trace_len() == 0
+
+	// Advancing manually to exact max_virtual_time_ns succeeds and halts cleanly on next check.
+	rep_ok := sim_m.run(mut bg, simulation.SimRunOptions{
+		max_steps:           4
+		max_virtual_time_ns: 100
+		step_advance_ns:     0
+		safety_policy:       .check_every_step
+		liveness_policy:     .require_before_end
+	}, manual_adv_exact_max_step, noop_safety_check, always_live_check, unsafe { nil }) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert rep_ok.steps_executed == 1 && rep_ok.final_time_ns == 100 && rep_ok.liveness_satisfied
+
+	// After Sim.run exits, active run bounds are cleared so normal advance_clock_ns works again.
+	_ = sim_m.advance_clock_ns(50) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	assert sim_m.now_ns() == 150
+}
+
+fn test_hardening_r2_trace_id_reuse_utf8_and_net_rng_rollback() {
+	// Adv H3: Destroyed trace followed by identical recreate (even under heap pointer reuse)
+	// must NOT satisfy a stale TraceReplayCursor on next() or next_nondet_input_into().
+	cfg := simulation.TraceConfig{
+		build_tag:         'reuse-id'
+		seed:              77
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       8
+		max_payload_bytes: 16
+		max_tag_bytes:     32
+	}
+	p1 := [u8(0x11), 0x22]
+	p2 := [u8(0xaa), 0xbb]
+	defer {
+		unsafe {
+			p1.free()
+			p2.free()
+		}
+	}
+	mut t1 := simulation.new_trace(cfg) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	_ = t1.record(10, .nondet_input, 1, 1, p1) or {
+		t1.destroy()
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut cur_next := t1.replay_cursor() or {
+		t1.destroy()
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut cur_nondet := t1.replay_cursor() or {
+		t1.destroy()
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	t1.destroy()
+
+	mut t2 := simulation.new_trace(cfg) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { t2.destroy() }
+	_ = t2.record(10, .nondet_input, 1, 1, p2) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _, _ := cur_next.next(&t2) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_replay_divergence
+		errors.destroy_error(err)
+	}
+	mut dst_nd := [u8(0), 0]
+	defer { unsafe { dst_nd.free() } }
+	if _ := cur_nondet.next_nondet_input_into(&t2, 1, 1, mut dst_nd) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_replay_divergence
+		errors.destroy_error(err)
+	}
+
+	// Adv M6: Invalid UTF-8 build_tag must fail closed in TraceConfig.validate(), v1 decode_trace,
+	// and v2 open_trace_v2_index / decode_trace (even with valid CRC32C).
+	bad_utf8 := '\xff\xfe'
+	if _ := (simulation.TraceConfig{
+		build_tag:         bad_utf8
+		seed:              1
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       4
+		max_payload_bytes: 16
+		max_tag_bytes:     16
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_config
+		errors.destroy_error(err)
+	}
+	// Craft CRC32C-valid v1 frame with invalid UTF-8 build_tag.
+	mut v1_tr := make_test_trace(1, 'ab', 4, 16)
+	defer { v1_tr.destroy() }
+	v1_sz := v1_tr.encoded_size_bytes() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v1_buf := []u8{len: v1_sz}
+	defer { unsafe { v1_buf.free() } }
+	_ = v1_tr.encode_into(mut v1_buf) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	// Extract inner payload, corrupt 2-byte build_tag at offset 19..21 to invalid UTF-8, reframe with valid CRC32C.
+	mut v1_inner := v1_buf[codec.frame_header_bytes..v1_sz - codec.frame_checksum_bytes].clone()
+	defer { unsafe { v1_inner.free() } }
+	v1_inner[19] = 0xff
+	v1_inner[20] = 0xfe
+	v1_bad_frame := frame_raw_payload_for_test(v1_inner) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { unsafe { v1_bad_frame.free() } }
+	dec_lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   1024
+		max_entries:       8
+		max_payload_bytes: 32
+		max_tag_bytes:     32
+	}
+	if mut bad_v1 := simulation.decode_trace(v1_bad_frame, .crc32c, dec_lim) {
+		bad_v1.destroy()
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_invalid_trace
+		errors.destroy_error(err)
+	}
+	// Same for v2 frame with invalid UTF-8 build_tag.
+	v2_opts := simulation.TraceV2Options{
+		checkpoint_interval: 2
+	}
+	v2_sz := v1_tr.encoded_v2_size_bytes(v2_opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v2_buf := []u8{len: v2_sz}
+	defer { unsafe { v2_buf.free() } }
+	_ = v1_tr.encode_v2_into(mut v2_buf, v2_opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v2_inner := v2_buf[codec.frame_header_bytes..v2_sz - codec.frame_checksum_bytes].clone()
+	defer { unsafe { v2_inner.free() } }
+	v2_inner[19] = 0xff
+	v2_inner[20] = 0xfe
+	v2_bad_frame := frame_raw_payload_for_test(v2_inner) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { unsafe { v2_bad_frame.free() } }
+	expect_v2_open_and_decode_err(v2_bad_frame, dec_lim, simulation.err_invalid_trace)
+
+	// Adv proof: SimNet overflow rollback with nonzero jitter + probabilistic fault (p=1.0),
+	// exercising lat_jit + extra_delay overflow and proving BOTH RNGs + trace + counters roll back.
+	mut net := simulation.new_sim_net(simulation.NetConfig{
+		node_count:        2
+		max_in_flight:     4
+		max_payload_bytes: 16
+		base_latency_ns:   max_u64 - 10
+		max_jitter_ns:     10
+		delivery_order:    .timestamp_stable
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { net.destroy() }
+	mut rng := unsafe { &random.Rng(vcalloc(int(sizeof(random.Rng)))) }
+	mut frng := unsafe { &random.Rng(vcalloc(int(sizeof(random.Rng)))) }
+	if rng == unsafe { nil } || frng == unsafe { nil } {
+		unsafe {
+			if rng != nil {
+				free(rng)
+			}
+			if frng != nil {
+				free(frng)
+			}
+		}
+		assert false
+		return
+	}
+	defer {
+		unsafe {
+			free(rng)
+			free(frng)
+		}
+	}
+	unsafe {
+		*rng = random.seeded(random.seed_from_u64(31), .pcg32_v1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		*frng = random.seeded(random.seed_from_u64(32), .pcg32_v1) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+	}
+	mut fi := simulation.new_fault_injector(simulation.FaultInjectorConfig{
+		max_rules:         4
+		max_custom_points: 0
+		max_tag_bytes:     16
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer { fi.destroy() }
+	fi.inject(simulation.FaultRule{
+		rule_id:         1
+		point:           .network_send
+		kind:            .delay
+		schedule:        .probabilistic
+		probability:     1.0
+		delay_ns:        20
+		max_activations: 1
+	}) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut tr := make_test_trace(31, 'net-rb', 8, 64)
+	defer { tr.destroy() }
+	mut rng_probe := *rng
+	mut frng_probe := *frng
+	exp_r := rng_probe.next_u64() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	exp_fr := frng_probe.next_u64() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	if _ := net.send(0, 1, 0, p1, mut rng, mut frng, mut fi, mut tr) {
+		assert false
+	} else {
+		assert errors.code_of(err) == simulation.err_overflow
+		errors.destroy_error(err)
+	}
+	assert net.in_flight() == 0 && tr.len() == 0 && fi.total_activations() == 0
+	assert (rng.next_u64() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}) == exp_r
+	assert (frng.next_u64() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}) == exp_fr
+}
+
+struct ConcurrentTraceWorker {
+	v1_frame []u8
+	v2_frame []u8
+mut:
+	traces  []simulation.Trace
+	cursors []simulation.TraceReplayCursor
+	ok      bool
+}
+
+fn concurrent_trace_id_worker(mut w ConcurrentTraceWorker) {
+	lim := simulation.TraceDecodeLimits{
+		max_frame_bytes:   4096
+		max_entries:       8
+		max_payload_bytes: 16
+		max_tag_bytes:     32
+	}
+	cfg := simulation.TraceConfig{
+		build_tag:         'conc'
+		seed:              1
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       8
+		max_payload_bytes: 16
+		max_tag_bytes:     32
+	}
+	p := [u8(1)]
+	defer { unsafe { p.free() } }
+	for _ in 0 .. 16 {
+		mut t0 := simulation.new_trace(cfg) or {
+			errors.destroy_error(err)
+			return
+		}
+		_ = t0.record(10, .nondet_input, 1, 1, p) or {
+			t0.destroy()
+			errors.destroy_error(err)
+			return
+		}
+		c0 := t0.replay_cursor() or {
+			t0.destroy()
+			errors.destroy_error(err)
+			return
+		}
+		w.traces << t0
+		w.cursors << c0
+
+		mut t1 := simulation.decode_trace(w.v1_frame, .crc32c, lim) or {
+			errors.destroy_error(err)
+			return
+		}
+		c1 := t1.replay_cursor() or {
+			t1.destroy()
+			errors.destroy_error(err)
+			return
+		}
+		w.traces << t1
+		w.cursors << c1
+
+		mut t2 := simulation.decode_trace(w.v2_frame, .crc32c, lim) or {
+			errors.destroy_error(err)
+			return
+		}
+		c2 := t2.replay_cursor() or {
+			t2.destroy()
+			errors.destroy_error(err)
+			return
+		}
+		w.traces << t2
+		w.cursors << c2
+	}
+	w.ok = true
+}
+
+fn free_concurrent_trace_worker(mut w ConcurrentTraceWorker) {
+	for mut t in w.traces {
+		t.destroy()
+	}
+	unsafe {
+		if w.traces.cap > 0 {
+			w.traces.free()
+		}
+		if w.cursors.cap > 0 {
+			w.cursors.free()
+		}
+	}
+}
+
+fn test_hardening_r3_concurrent_trace_id_uniqueness() {
+	// Adv R2 H1 / Rev R2 M1: Concurrent new_trace + v1/v2 decode_trace across 4 threads must
+	// allocate strictly unique, race-free trace IDs so cross-trace cursors always fail closed.
+	mut base_t := make_test_trace(1, 'conc', 8, 16)
+	defer { base_t.destroy() }
+	p := [u8(1)]
+	defer { unsafe { p.free() } }
+	_ = base_t.record(10, .nondet_input, 1, 1, p) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	v1_sz := base_t.encoded_size_bytes() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v1 := []u8{len: v1_sz, cap: v1_sz}
+	defer { unsafe { v1.free() } }
+	_ = base_t.encode_into(mut v1) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	v2_opts := simulation.TraceV2Options{
+		checkpoint_interval: 2
+	}
+	v2_sz := base_t.encoded_v2_size_bytes(v2_opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut v2 := []u8{len: v2_sz, cap: v2_sz}
+	defer { unsafe { v2.free() } }
+	_ = base_t.encode_v2_into(mut v2, v2_opts) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut w1 := &ConcurrentTraceWorker{
+		v1_frame: v1
+		v2_frame: v2
+		traces:   []simulation.Trace{cap: 48}
+		cursors:  []simulation.TraceReplayCursor{cap: 48}
+	}
+	mut w2 := &ConcurrentTraceWorker{
+		v1_frame: v1
+		v2_frame: v2
+		traces:   []simulation.Trace{cap: 48}
+		cursors:  []simulation.TraceReplayCursor{cap: 48}
+	}
+	mut w3 := &ConcurrentTraceWorker{
+		v1_frame: v1
+		v2_frame: v2
+		traces:   []simulation.Trace{cap: 48}
+		cursors:  []simulation.TraceReplayCursor{cap: 48}
+	}
+	mut w4 := &ConcurrentTraceWorker{
+		v1_frame: v1
+		v2_frame: v2
+		traces:   []simulation.Trace{cap: 48}
+		cursors:  []simulation.TraceReplayCursor{cap: 48}
+	}
+	defer {
+		free_concurrent_trace_worker(mut w1)
+		free_concurrent_trace_worker(mut w2)
+		free_concurrent_trace_worker(mut w3)
+		free_concurrent_trace_worker(mut w4)
+		unsafe {
+			free(w1)
+			free(w2)
+			free(w3)
+			free(w4)
+		}
+	}
+	th1 := spawn concurrent_trace_id_worker(mut w1)
+	th2 := spawn concurrent_trace_id_worker(mut w2)
+	th3 := spawn concurrent_trace_id_worker(mut w3)
+	th4 := spawn concurrent_trace_id_worker(mut w4)
+	th1.wait()
+	th2.wait()
+	th3.wait()
+	th4.wait()
+	assert w1.ok && w2.ok && w3.ok && w4.ok
+	assert w1.traces.len == 48 && w2.traces.len == 48 && w3.traces.len == 48 && w4.traces.len == 48
+	mut all_t := []&simulation.Trace{cap: 192}
+	mut all_c := []simulation.TraceReplayCursor{cap: 192}
+	defer {
+		unsafe {
+			all_t.free()
+			all_c.free()
+		}
+	}
+	for i in 0 .. 48 {
+		all_t << &w1.traces[i]
+		all_c << w1.cursors[i]
+	}
+	for i in 0 .. 48 {
+		all_t << &w2.traces[i]
+		all_c << w2.cursors[i]
+	}
+	for i in 0 .. 48 {
+		all_t << &w3.traces[i]
+		all_c << w3.cursors[i]
+	}
+	for i in 0 .. 48 {
+		all_t << &w4.traces[i]
+		all_c << w4.cursors[i]
+	}
+	for i in 0 .. all_t.len {
+		for j in 0 .. all_t.len {
+			if i == j {
+				continue
+			}
+			mut cur := all_c[i]
+			if _, _ := cur.next(all_t[j]) {
+				assert false
+			} else {
+				assert errors.code_of(err) == simulation.err_replay_divergence
+				errors.destroy_error(err)
+			}
+		}
+	}
+}

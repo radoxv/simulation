@@ -46,11 +46,16 @@ pub:
 	delivery_order    DeliveryOrder
 }
 
-// validate verifies positive bounds (node_count in 1..1024) and non-unset delivery_order.
+// validate verifies positive bounds (node_count in 1..1024), representable queue capacity,
+// and non-unset delivery_order.
 pub fn (c NetConfig) validate() ! {
 	if c.node_count <= 0 || c.node_count > 1024 || c.max_in_flight <= 0 || c.max_payload_bytes <= 0
 		|| c.delivery_order == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid sim net config')
+	}
+	if !memory.check_array_metadata_cap(c.max_in_flight, u64(sizeof(NetSlot)))
+		|| !memory.check_array_metadata_cap(c.max_in_flight, u64(sizeof(NetHeapItem))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'sim net max_in_flight exceeds array bounds')
 	}
 	_ = memory.checked_add_u64(c.base_latency_ns, c.max_jitter_ns) or {
 		errors.destroy_error(err)
@@ -419,19 +424,22 @@ pub fn (mut n SimNet) send(src u32, dst u32, now_ns u64, payload []u8, mut rng r
 		rng = saved_rng
 		fault_rng = saved_frng
 		faults.rollback_tx()
-		return err
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'net latency + jitter overflow')
 	}
 	total_delay := memory.checked_add_u64(lat_jit, extra_delay) or {
 		rng = saved_rng
 		fault_rng = saved_frng
 		faults.rollback_tx()
-		return err
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'net total delay overflow')
 	}
 	mut deliver_ns := memory.checked_add_u64(now_ns, total_delay) or {
 		rng = saved_rng
 		fault_rng = saved_frng
 		faults.rollback_tx()
-		return err
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'net delivery timestamp overflow')
 	}
 	link_idx := int(src) * n.cfg.node_count + int(dst)
 	if n.cfg.delivery_order == .fifo_per_link && deliver_ns < n.link_last_ns[link_idx] {
@@ -580,7 +588,8 @@ pub fn (mut n SimNet) try_deliver(now_ns u64, mut rng random.Rng, mut fault_rng 
 		new_deliver_ns := memory.checked_add_u64(top.deliver_ns, decision.delay_ns) or {
 			fault_rng = saved_frng
 			faults.rollback_tx()
-			return err
+			errors.destroy_error(err)
+			return errors.new_literal(err_overflow, .invalid_input, 'net delivery delay overflow')
 		}
 		mut fmeta := []u8{len: 8}
 		defer {
@@ -765,6 +774,9 @@ pub fn (c DiskConfig) validate() ! {
 	}
 	if total > u64(max_int) || !memory.check_array_metadata_cap(int(total), 1) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'sim disk image exceeds representable array bounds')
+	}
+	if !memory.check_array_metadata_cap(c.max_pending_writes, u64(sizeof(PendingSectorWrite))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'sim disk max_pending_writes exceeds array bounds')
 	}
 }
 

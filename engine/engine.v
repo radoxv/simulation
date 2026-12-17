@@ -64,11 +64,15 @@ pub:
 	tie_break_policy  TieBreakPolicy
 }
 
-// validate verifies non-unset policies, positive max_events, and non-negative max_payload_bytes.
+// validate verifies non-unset policies, positive representable max_events, and non-negative max_payload_bytes.
 pub fn (c EngineConfig) validate() ! {
 	if c.rng_algorithm == .unset || c.tie_break_policy == .unset || c.max_events <= 0
 		|| c.max_payload_bytes < 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid engine config')
+	}
+	if !memory.check_array_metadata_cap(c.max_events, u64(sizeof(ScheduledEvent)))
+		|| !memory.check_array_metadata_cap(c.max_events, u64(sizeof(EventHeapMeta))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'engine max_events exceeds array bounds')
 	}
 }
 
@@ -489,7 +493,14 @@ pub fn (mut s Simulation) schedule_after_quantity(dt units.Quantity, priority i3
 	if !dt.is_valid() || !dt.unit().dimension().equals(sec_unit.dimension()) {
 		return errors.new_literal(err_unit_mismatch, .invalid_input, 'expected SI time quantity')
 	}
-	dt_s := dt.convert(sec_unit)!
+	raw := dt.value()
+	if !math.is_finite(raw) || (!dt.unit().is_affine() && raw < 0.0) {
+		return errors.new_literal(err_invalid_event, .invalid_input, 'negative or non-finite delay quantity')
+	}
+	dt_s := dt.convert(sec_unit) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'delay quantity conversion overflow')
+	}
 	sec := dt_s.value()
 	if !math.is_finite(sec) || sec < 0.0 {
 		return errors.new_literal(err_invalid_event, .invalid_input, 'negative or non-finite delay quantity')
@@ -637,18 +648,18 @@ fn (mut s Simulation) advance_impl(mut ctx bctx.Context, until_ns u64, max_dispa
 			break
 		}
 		ctx.check() or { return map_ctx_err(err) }
-		if same_clock_domain {
-			if dl := ctx.deadline_ns() {
-				if next_t >= dl {
-					return errors.new_literal(err_deadline_exceeded, .timeout, 'simulation context deadline exceeded')
-				}
-			}
-		}
 		if dispatched >= max_dispatch {
 			return AdvanceReport{
 				events_dispatched: dispatched
 				final_time_ns:     s.now_ns()
 				hit_event_limit:   true
+			}
+		}
+		if same_clock_domain {
+			if dl := ctx.deadline_ns() {
+				if next_t >= dl {
+					return errors.new_literal(err_deadline_exceeded, .timeout, 'simulation context deadline exceeded')
+				}
 			}
 		}
 		if trace_enabled {
@@ -671,6 +682,7 @@ fn (mut s Simulation) advance_impl(mut ctx bctx.Context, until_ns u64, max_dispa
 			}
 		}
 	}
+	ctx.check() or { return map_ctx_err(err) }
 	if same_clock_domain {
 		if dl := ctx.deadline_ns() {
 			if until_ns >= dl {

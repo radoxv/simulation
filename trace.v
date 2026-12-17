@@ -2,9 +2,11 @@
 // SHA-256 digesting, and nondeterministic-input schedule replay.
 module simulation
 
+import base.clock
 import base.errors
 import codec
 import kernels.bits
+import kernels.bytes
 import kernels.random
 import memory
 
@@ -52,13 +54,35 @@ pub:
 	max_tag_bytes     int
 }
 
-// validate verifies non-empty bounded build_tag, non-unset rng_algorithm, .crc32c checksum
-// policy (required for v1 SIMT framing), and positive ceilings.
+fn is_valid_utf8_bytes(buf []u8) bool {
+	if buf.len == 0 {
+		return true
+	}
+	bytes.validate_utf8(buf) or {
+		errors.destroy_error(err)
+		return false
+	}
+	return true
+}
+
+fn is_valid_utf8_str(s string) bool {
+	if s == '' {
+		return true
+	}
+	s_bytes := unsafe { s.str.vbytes(s.len) }
+	return is_valid_utf8_bytes(s_bytes)
+}
+
+// validate verifies non-empty bounded UTF-8 build_tag, non-unset rng_algorithm, .crc32c checksum
+// policy (required for v1 SIMT framing), positive ceilings, and representable entry capacity.
 pub fn (c TraceConfig) validate() ! {
 	if c.rng_algorithm == .unset || c.checksum != .crc32c || c.max_entries <= 0
 		|| c.max_payload_bytes <= 0 || c.max_tag_bytes <= 0 || c.build_tag == ''
-		|| c.build_tag.len > c.max_tag_bytes {
+		|| c.build_tag.len > c.max_tag_bytes || !is_valid_utf8_str(c.build_tag) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid trace config')
+	}
+	if !memory.check_array_metadata_cap(c.max_entries, u64(sizeof(StoredTraceEntry))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'trace max_entries exceeds array bounds')
 	}
 }
 
@@ -76,6 +100,9 @@ pub fn (l TraceDecodeLimits) validate() ! {
 	if l.max_frame_bytes == 0 || l.max_frame_bytes > u64(max_int) || l.max_entries <= 0
 		|| l.max_payload_bytes <= 0 || l.max_tag_bytes <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid trace decode limits')
+	}
+	if !memory.check_array_metadata_cap(l.max_entries, u64(sizeof(StoredTraceEntry))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'trace decode max_entries exceeds array bounds')
 	}
 }
 
@@ -151,16 +178,25 @@ mut:
 	pos int
 }
 
-fn make_trace_id(ptr voidptr, seed u64, max_entries int) u64 {
-	mixed := u64(ptr) ^ (seed * u64(0x9e3779b97f4a7c15)) ^ (u64(max_entries) << 32)
-	return mixed | u64(1)
+fn next_trace_id() !u64 {
+	ts := clock.new_timestamp(0, 0, 0, .utc_z, 0, .manual) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'trace id timestamp failed')
+	}
+	mut mc := clock.new_manual_clock(ts, 0) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_overflow, .invalid_input, 'trace id overflow')
+	}
+	tid := mc.domain_id()
+	mc.destroy()
+	return tid
 }
 
 // new_trace constructs a bounded Trace after validating cfg.
 pub fn new_trace(cfg TraceConfig) !Trace {
 	cfg.validate()!
+	tid := next_trace_id()!
 	entries := []StoredTraceEntry{cap: cfg.max_entries}
-	tid := make_trace_id(entries.data, cfg.seed, cfg.max_entries)
 	return Trace{
 		trace_id:          tid
 		seed_val:          cfg.seed
@@ -595,6 +631,11 @@ pub fn decode_trace(src []u8, checksum codec.ChecksumPolicy, limits TraceDecodeL
 	unsafe {
 		tag_buf[int(tag_len)] = 0
 	}
+	tag_view := unsafe { tag_buf.vbytes(int(tag_len)) }
+	if !is_valid_utf8_bytes(tag_view) {
+		unsafe { free(tag_buf) }
+		return errors.new_literal(err_invalid_trace, .corrupt, 'invalid UTF-8 trace build_tag')
+	}
 	entry_count := r.read_u32_le() or {
 		unsafe { free(tag_buf) }
 		errors.destroy_error(err)
@@ -613,8 +654,11 @@ pub fn decode_trace(src []u8, checksum codec.ChecksumPolicy, limits TraceDecodeL
 		unsafe { free(tag_buf) }
 		return errors.new_literal(err_invalid_trace, .corrupt, 'truncated trace entries')
 	}
+	tid := next_trace_id() or {
+		unsafe { free(tag_buf) }
+		return err
+	}
 	entries := []StoredTraceEntry{cap: limits.max_entries}
-	tid := make_trace_id(entries.data, seed, limits.max_entries)
 	mut out := unsafe { &Trace(vcalloc(int(sizeof(Trace)))) }
 	if out == unsafe { nil } {
 		unsafe {
