@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/simulation` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.2.1
 - `simulation` (`fault.v`, `trace.v`, `trace_v2.v`, `adapters.v`, `sim.v`):
   - Enforced `memory.check_array_metadata_cap` in `FaultInjectorConfig.validate`, `TraceConfig.validate`, `TraceDecodeLimits.validate`, `NetConfig.validate`, and `DiskConfig.validate` to fail closed with `err_invalid_config` (`240001`) before oversized slice allocations.
