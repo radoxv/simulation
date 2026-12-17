@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/simulation` are documented in this file.
 
-## [Unreleased]
-
+## 0.2.1
 - `simulation` (`fault.v`, `trace.v`, `trace_v2.v`, `adapters.v`, `sim.v`):
   - Enforced `memory.check_array_metadata_cap` in `FaultInjectorConfig.validate`, `TraceConfig.validate`, `TraceDecodeLimits.validate`, `NetConfig.validate`, and `DiskConfig.validate` to fail closed with `err_invalid_config` (`240001`) before oversized slice allocations.
   - Replaced pointer-derived `Trace` IDs with a thread-safe, atomically allocated non-repeating `trace_id` (via `base.clock`'s lock-free `sync.stdatomic` CAS counter) across `new_trace` and v1/v2 `decode_trace`, preventing stale `TraceReplayCursor` collisions under allocator address reuse or concurrent trace construction; validated UTF-8 `build_tag` in `TraceConfig.validate`, v1 `decode_trace`, and v2 `open_trace_v2_index`/`decode_trace`.

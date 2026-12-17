@@ -390,7 +390,7 @@ fn run_robotics_providers() ! {
 }
 
 fn run_example() ! {
-	assert simulation.version == '0.2.0'
+	assert simulation.version == '0.2.1'
 	run_clock_and_scheduler()!
 	run_sim_harness_showcase()!
 	run_engine_and_integrator()!
