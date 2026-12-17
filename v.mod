@@ -1,7 +1,7 @@
 Module {
 	name: 'simulation'
 	description: 'Explicit-lifetime deterministic virtual clock, fault injection, binary trace replay, simulated network/disk adapters, discrete-event simulation with ODE/symplectic integrators, and robotics simulator receipts for V'
-	version: '0.2.0'
+	version: '0.2.1'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/simulation'
