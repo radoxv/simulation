@@ -92,12 +92,17 @@ fn point_mass_info(self voidptr) ProviderInfo {
 
 fn point_mass_reset(self voidptr, seed u64, algo random.Algorithm, initial_state []f64) ! {
 	_ = seed
-	_ = algo
 	if self == unsafe { nil } {
 		return errors.new_literal(err_invalid_provider, .invalid_input, 'nil point mass provider state')
 	}
+	if algo == .unset {
+		return errors.new_literal(err_invalid_scenario, .invalid_input, 'unset rng algorithm')
+	}
 	if initial_state.len != 2 {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'point mass expects 2D initial state')
+	}
+	if !math.is_finite(initial_state[0]) || !math.is_finite(initial_state[1]) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite point mass initial state')
 	}
 	mut st := unsafe { &PointMassState(self) }
 	st.cur_state[0] = initial_state[0]
@@ -106,17 +111,116 @@ fn point_mass_reset(self voidptr, seed u64, algo random.Algorithm, initial_state
 	st.cur_force = 0.0
 }
 
+const f64_min_normal = 2.2250738585072014e-308
+const exp_sentinel = -10000
+
+struct ScaledTerm {
+	mant f64
+	exp  int
+}
+
+@[inline]
+fn scaled_val(x f64) ScaledTerm {
+	if x == 0.0 {
+		return ScaledTerm{
+			mant: 0.0
+			exp:  exp_sentinel
+		}
+	}
+	m, e := math.frexp(x)
+	return ScaledTerm{
+		mant: m
+		exp:  e
+	}
+}
+
+@[inline]
+fn scaled_neg_prod(a f64, b f64) ScaledTerm {
+	if a == 0.0 || b == 0.0 {
+		return ScaledTerm{
+			mant: 0.0
+			exp:  exp_sentinel
+		}
+	}
+	am, ae := math.frexp(a)
+	bm, be := math.frexp(b)
+	pm, pe := math.frexp(-(am * bm))
+	return ScaledTerm{
+		mant: pm
+		exp:  ae + be + pe
+	}
+}
+
+@[inline]
+fn point_mass_eval_accel(force f64, stiffness f64, damping f64, mass f64, q f64, v f64) f64 {
+	kq := stiffness * q
+	cv := damping * v
+	kq_ok := (stiffness == 0.0 || q == 0.0) || (math.is_finite(kq) && math.abs(kq) >= f64_min_normal)
+	cv_ok := (damping == 0.0 || v == 0.0) || (math.is_finite(cv) && math.abs(cv) >= f64_min_normal)
+	if kq_ok && cv_ok {
+		num := force - kq - cv
+		if math.is_finite(num) {
+			res := num / mass
+			if math.is_finite(res) {
+				return res
+			}
+		}
+	}
+	// Exact exponent-separated 3-term sum sorted by descending magnitude so any
+	// pairwise cancellation re-normalizes before combining the remaining term,
+	// followed by a single normalized division and ldexp by mass.
+	mut t0 := scaled_val(force)
+	mut t1 := scaled_neg_prod(stiffness, q)
+	mut t2 := scaled_neg_prod(damping, v)
+	if t0.exp < t1.exp {
+		t0, t1 = t1, t0
+	}
+	if t1.exp < t2.exp {
+		t1, t2 = t2, t1
+	}
+	if t0.exp < t1.exp {
+		t0, t1 = t1, t0
+	}
+	if t0.mant == 0.0 {
+		return 0.0
+	}
+	m_mant, m_exp := math.frexp(mass)
+	if t1.mant == 0.0 {
+		return math.ldexp(t0.mant / m_mant, t0.exp - m_exp)
+	}
+	ab_m := t0.mant + math.ldexp(t1.mant, t1.exp - t0.exp)
+	if ab_m == 0.0 {
+		if t2.mant == 0.0 {
+			return 0.0
+		}
+		return math.ldexp(t2.mant / m_mant, t2.exp - m_exp)
+	}
+	rm, re := math.frexp(ab_m)
+	ab_exp := t0.exp + re
+	if t2.mant == 0.0 {
+		return math.ldexp(rm / m_mant, ab_exp - m_exp)
+	}
+	top := if ab_exp >= t2.exp { ab_exp } else { t2.exp }
+	sum_m := math.ldexp(rm, ab_exp - top) + math.ldexp(t2.mant, t2.exp - top)
+	if sum_m == 0.0 {
+		return 0.0
+	}
+	sm, se := math.frexp(sum_m)
+	return math.ldexp(sm / m_mant, top + se - m_exp)
+}
+
 fn point_mass_deriv(t f64, y []f64, mut dy []f64, user_data voidptr) ! {
 	_ = t
 	st := unsafe { &PointMassState(user_data) }
 	dy[0] = y[1]
-	dy[1] = (st.cur_force - st.stiffness * y[0] - st.damping * y[1]) / st.mass_kg_val
+	dy[1] = point_mass_eval_accel(st.cur_force, st.stiffness, st.damping, st.mass_kg_val, y[0],
+		y[1])
 }
 
 fn point_mass_accel(t f64, q []f64, mut a []f64, user_data voidptr) ! {
 	_ = t
 	st := unsafe { &PointMassState(user_data) }
-	a[0] = (st.cur_force - st.stiffness * q[0]) / st.mass_kg_val
+	a[0] = point_mass_eval_accel(st.cur_force, st.stiffness, 0.0, st.mass_kg_val, q[0], 0.0)
 }
 
 fn point_mass_step(self voidptr, step_index u32, dt_s f64, control []f64, mut out_state []f64) ! {
@@ -126,6 +230,9 @@ fn point_mass_step(self voidptr, step_index u32, dt_s f64, control []f64, mut ou
 	}
 	if control.len != 1 || out_state.len != 2 {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'point mass step dimension mismatch')
+	}
+	if !math.is_finite(control[0]) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite point mass control force')
 	}
 	mut st := unsafe { &PointMassState(self) }
 	st.cur_force = control[0]
@@ -325,6 +432,10 @@ fn diff_drive_reset(self voidptr, seed u64, algo random.Algorithm, initial_state
 	if initial_state.len != 3 {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'diff drive expects 3D initial state')
 	}
+	if !math.is_finite(initial_state[0]) || !math.is_finite(initial_state[1])
+		|| !math.is_finite(initial_state[2]) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite diff drive initial state')
+	}
 	mut st := unsafe { &DiffDriveState(self) }
 	new_rng := random.seeded(random.seed_from_u64(seed), algo)!
 	unsafe {
@@ -341,8 +452,18 @@ fn diff_drive_reset(self voidptr, seed u64, algo random.Algorithm, initial_state
 fn diff_drive_deriv(t f64, y []f64, mut dy []f64, user_data voidptr) ! {
 	_ = t
 	st := unsafe { &DiffDriveState(user_data) }
-	v := 0.5 * (st.cur_vl + st.cur_vr)
-	omega := (st.cur_vr - st.cur_vl) / st.wheel_base_m
+	sum_v := st.cur_vl + st.cur_vr
+	v := if math.is_inf(sum_v, 0) {
+		0.5 * st.cur_vl + 0.5 * st.cur_vr
+	} else {
+		0.5 * sum_v
+	}
+	diff_v := st.cur_vr - st.cur_vl
+	omega := if math.is_inf(diff_v, 0) {
+		st.cur_vr / st.wheel_base_m - st.cur_vl / st.wheel_base_m
+	} else {
+		diff_v / st.wheel_base_m
+	}
 	dy[0] = v * math.cos(y[2])
 	dy[1] = v * math.sin(y[2])
 	dy[2] = omega
@@ -366,16 +487,41 @@ fn diff_drive_step(self voidptr, step_index u32, dt_s f64, control []f64, mut ou
 	if control.len != 2 || out_state.len != 3 {
 		return errors.new_literal(err_invalid_scenario, .invalid_input, 'diff drive step dimension mismatch')
 	}
+	if !math.is_finite(control[0]) || !math.is_finite(control[1]) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite wheel control speed')
+	}
+	if !math.is_finite(dt_s) {
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite diff drive dt_s')
+	}
 	mut st := unsafe { &DiffDriveState(self) }
+	if dt_s <= 0.0 || dt_s > st.max_dt_s {
+		return errors.new_literal(err_provider_failed, .unavailable, 'diff drive invalid step size dt_s')
+	}
+	saved_rng := unsafe { *st.rng }
 	mut vl := control[0]
 	mut vr := control[1]
 	if st.noise_sigma > 0.0 {
-		vl += st.rng.normal(0.0, st.noise_sigma)!
-		vr += st.rng.normal(0.0, st.noise_sigma)!
+		n_l := st.rng.normal(0.0, st.noise_sigma) or {
+			unsafe { *st.rng = saved_rng }
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'diff drive noise draw failed')
+		}
+		n_r := st.rng.normal(0.0, st.noise_sigma) or {
+			unsafe { *st.rng = saved_rng }
+			errors.destroy_error(err)
+			return errors.new_literal(err_provider_failed, .unavailable, 'diff drive noise draw failed')
+		}
+		vl += n_l
+		vr += n_r
+	}
+	if !math.is_finite(vl) || !math.is_finite(vr) {
+		unsafe { *st.rng = saved_rng }
+		return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite perturbed wheel speed')
 	}
 	st.cur_vl = clamp_wheel_speed(vl, st.max_wheel_speed_mps)
 	st.cur_vr = clamp_wheel_speed(vr, st.max_wheel_speed_mps)
 	_ = st.ig.step_into(st.cur_state, st.cur_t, dt_s, mut out_state, diff_drive_deriv, self) or {
+		unsafe { *st.rng = saved_rng }
 		code := errors.code_of(err)
 		errors.destroy_error(err)
 		if code == engine.err_stability_exceeded {

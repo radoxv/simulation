@@ -116,10 +116,14 @@ selection in rule insertion order:
   (`matched = false` and `first_divergence_index` on divergence, `-1` on match,
   `-2` on header mismatch); returns error only on uninitialized trace or `.unset`
   policy.
-- `TraceReplayCursor`: stores `(trace_id, expected_len, pos)` without raw
-  pointers; `next(&trace)` and `next_nondet_input_into(&trace, actor, code, mut dst)`
-  fail closed with `err_replay_divergence` (`240011`) on mismatch without
-  advancing `pos`.
+- `TraceReplayCursor`: stores a thread-safe, process-unique non-repeating
+  `(trace_id, expected_gen, expected_len, pos)` (allocated atomically via
+  `base.clock`'s `sync.stdatomic` CAS domain-ID sequence) without raw pointers
+  (immune to heap-address reuse after `destroy()` and safe under concurrent
+  `Trace` construction/decoding); `next(&trace)` and
+  `next_nondet_input_into(&trace, actor, code, mut dst)` fail closed with
+  `err_replay_divergence` (`240011`) on mismatch without advancing `pos`.
+  `build_tag` is validated as non-empty UTF-8 on construction and v1/v2 decode.
 
 ### 4. `SimNet` & `SimDisk` (`adapters.v`)
 
@@ -151,8 +155,11 @@ selection in rule insertion order:
   `encoded_trace_size_bytes`, `trace_at`, `trace_view`, `trace_replay_cursor`).
 - `run(mut ctx, opts SimRunOptions, step_fn, safety_fn, liveness_fn, user_data) !SimRunReport`:
   rejects nil `step_fn`, nil active predicates, `step_advance_ns > clock.max_advance_ns`,
-  or re-entrant calls (`err_reentrant_call`, `240025`). Checks safety after
-  every step (including `.stop_reached`), wrapping violations as
+  or re-entrant calls (`err_reentrant_call`, `240025`). Preflights same-domain context
+  deadlines (`next_t >= deadline` -> `err_deadline_exceeded`) and `max_virtual_time_ns`
+  atomically before advancing the clock (both for `step_advance_ns > 0` and callback-driven
+  `advance_clock*` calls), halts immediately if `destroy()` is requested inside `step_fn`,
+  checks safety after every step (including `.stop_reached`), wrapping violations as
   `err_invariant_violated` (`240012`); under `.require_before_end`, unmet
   liveness at horizon or `.stop_reached` fails with `err_liveness_timeout` (`240013`).
 

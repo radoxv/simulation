@@ -4,6 +4,7 @@ module simulation
 import base.errors
 import kernels.random
 import math
+import memory
 
 // FaultPoint identifies a declared fault injection site.
 // Zero value .unset fails closed with err_invalid_fault.
@@ -135,10 +136,15 @@ pub:
 	max_tag_bytes     int
 }
 
-// validate verifies positive max_rules, non-negative max_custom_points, and positive max_tag_bytes.
+// validate verifies positive max_rules, non-negative max_custom_points, positive max_tag_bytes,
+// and representable pre-allocated array bounds.
 pub fn (c FaultInjectorConfig) validate() ! {
 	if c.max_rules <= 0 || c.max_custom_points < 0 || c.max_tag_bytes <= 0 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid fault injector config')
+	}
+	if !memory.check_array_metadata_cap(c.max_rules, u64(sizeof(StoredFaultRule)))
+		|| !memory.check_array_metadata_cap(c.max_custom_points, u64(sizeof(string))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'fault injector capacity exceeds array bounds')
 	}
 }
 

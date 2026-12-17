@@ -51,7 +51,9 @@ digital-twin numerical integration from distributed fault injection.
   `advance_traced(mut ctx, until_ns, max_dispatch, model, mut trace simulation.Trace) !AdvanceReport`:
   reject `until_ns < now_ns` with `err_past_time` (`241003`) and
   `max_dispatch == 0` with `err_invalid_config` (`241001`) atomically, honor
-  `bctx.Context` before each dispatch (`err_canceled` / `err_deadline_exceeded`),
+  `bctx.Context` before each dispatch and before the final virtual-clock advance
+  to `until_ns` (`err_canceled` / `err_deadline_exceeded`), check `max_dispatch`
+  exhaustion before testing the next un-dispatched event's prospective deadline,
   record `.event_dispatch` entries into `trace` under `advance_traced`, and set
   `hit_event_limit: true` when `max_dispatch` stops advancement before `until_ns`.
 

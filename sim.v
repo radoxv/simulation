@@ -153,16 +153,19 @@ pub struct Sim {
 	max_advance_ns u64
 	initialized    bool
 mut:
-	vclock          VirtualClock
-	rngs            &SimRngs = unsafe { nil }
-	faults          FaultInjector
-	trace           Trace
-	net             SimNet
-	disk            SimDisk
-	has_net_v       bool
-	has_dsk_v       bool
-	running         bool
-	destroy_pending bool
+	vclock           VirtualClock
+	rngs             &SimRngs = unsafe { nil }
+	faults           FaultInjector
+	trace            Trace
+	net              SimNet
+	disk             SimDisk
+	has_net_v        bool
+	has_dsk_v        bool
+	running          bool
+	destroy_pending  bool
+	run_max_time_ns  u64
+	run_has_deadline bool
+	run_deadline_ns  u64
 }
 
 // new_sim constructs a deterministic Sim harness with independently split RNG streams.
@@ -282,8 +285,20 @@ fn (s &Sim) preflight_clock_trace(target_ns u64) ! {
 	}
 }
 
+fn (s &Sim) check_run_clock_bounds(target_ns u64) ! {
+	if !s.running {
+		return
+	}
+	if s.run_has_deadline && target_ns >= s.run_deadline_ns {
+		return errors.new_literal(err_deadline_exceeded, .timeout, 'simulation context deadline exceeded')
+	}
+	if target_ns > s.run_max_time_ns {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'clock advance exceeds max_virtual_time_ns')
+	}
+}
+
 // advance_clock advances s's VirtualClock by delta and records a .clock_advance trace entry.
-// Transactionally preflights trace capacity before mutating the clock.
+// Transactionally preflights active Sim.run bounds and trace capacity before mutating the clock.
 pub fn (mut s Sim) advance_clock(delta time.Duration) !u64 {
 	if !s.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized sim')
@@ -299,6 +314,7 @@ pub fn (mut s Sim) advance_clock(delta time.Duration) !u64 {
 		errors.destroy_error(err)
 		return errors.new_literal(err_overflow, .invalid_input, 'monotonic clock overflow')
 	}
+	s.check_run_clock_bounds(target)!
 	s.preflight_clock_trace(target)!
 	now := s.vclock.advance(delta)!
 	empty_p := []u8{}
@@ -329,6 +345,7 @@ pub fn (mut s Sim) advance_clock_to_ns(target_ns u64) !u64 {
 	if target_ns == cur {
 		return cur
 	}
+	s.check_run_clock_bounds(target_ns)!
 	s.preflight_clock_trace(target_ns)!
 	now := s.vclock.advance_to_ns(target_ns)!
 	empty_p := []u8{}
@@ -397,7 +414,11 @@ pub fn (mut s Sim) evaluate_fault(point FaultPoint, tag string) !FaultDecision {
 	now := s.vclock.now_ns()
 	saved_frng := s.rngs.fault
 	s.faults.begin_tx()
-	decision := s.faults.evaluate(point, tag, now, mut s.rngs.fault)!
+	decision := s.faults.evaluate(point, tag, now, mut s.rngs.fault) or {
+		s.rngs.fault = saved_frng
+		s.faults.rollback_tx()
+		return err
+	}
 	if decision.triggered {
 		// Preflight trace capacity BEFORE applying wall skew so a full trace never leaves wall time skewed.
 		s.preflight_clock_trace(now) or {
@@ -689,9 +710,20 @@ pub fn (mut s Sim) run(mut ctx bctx.Context, opts SimRunOptions, step_fn SimStep
 	if !ctx.is_initialized() {
 		return errors.new_literal(err_invalid_context, .invalid_input, 'uninitialized simulation context')
 	}
+	same_clock_domain := ctx.clock_source().domain_id() == s.vclock.domain_id()
 	s.running = true
+	s.run_max_time_ns = opts.max_virtual_time_ns
+	if same_clock_domain {
+		if dl := ctx.deadline_ns() {
+			s.run_has_deadline = true
+			s.run_deadline_ns = dl
+		}
+	}
 	defer {
 		s.running = false
+		s.run_max_time_ns = 0
+		s.run_has_deadline = false
+		s.run_deadline_ns = 0
 		if s.destroy_pending {
 			s.destroy()
 		}
@@ -721,6 +753,13 @@ pub fn (mut s Sim) run(mut ctx bctx.Context, opts SimRunOptions, step_fn SimStep
 			if next_t > opts.max_virtual_time_ns {
 				break
 			}
+			if same_clock_domain {
+				if dl := ctx.deadline_ns() {
+					if next_t >= dl {
+						return errors.new_literal(err_deadline_exceeded, .timeout, 'simulation context deadline exceeded')
+					}
+				}
+			}
 			s.advance_clock_ns(opts.step_advance_ns)!
 		}
 		ctrl := step_fn(mut s, steps, user_data)!
@@ -734,7 +773,7 @@ pub fn (mut s Sim) run(mut ctx bctx.Context, opts SimRunOptions, step_fn SimStep
 				return errors.new_literal(err_invariant_violated, .conflict, 'simulation safety invariant violated')
 			}
 		}
-		if ctrl == .stop_reached {
+		if ctrl == .stop_reached || s.destroy_pending {
 			stopped_early = true
 			break
 		}

@@ -668,3 +668,433 @@ fn test_symplectic_euler_hamiltonian_overlap_and_step_quantity_valid() ! {
 	assert math.abs(qdiag.next_t - 0.1) < 1e-12
 	assert math.abs(y1[0] - 0.9) < 1e-12
 }
+
+struct CancelCbState {
+mut:
+	cancel &bctx.Cancel
+	hits   int
+}
+
+fn cancel_in_cb(self voidptr, mut _ Simulation, _ EventView) ! {
+	unsafe {
+		mut st := &CancelCbState(self)
+		st.hits++
+		st.cancel.cancel()
+	}
+}
+
+fn zero_accel(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = 0.0
+}
+
+fn huge_const_accel(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = 1e308
+}
+
+fn test_hardening_advance_post_cancel_config_cap_units_overflow_and_verlet_scaling() ! {
+	// B5: If a ModelRef callback cancels ctx during the final due event before until_ns,
+	// advance() must detect cancellation and NOT advance VirtualClock to until_ns.
+	mut sim := new_simulation(EngineConfig{
+		seed:              11
+		rng_algorithm:     .pcg32_v1
+		initial_time_ns:   0
+		max_events:        4
+		max_payload_bytes: 16
+		tie_break_policy:  .priority_then_fifo
+	})!
+	defer { sim.destroy() }
+	empty_p := []u8{}
+	_ = sim.schedule(EventSpec{ time_ns: 100, priority: 0, kind: 1, target_id: 1, payload: empty_p })!
+	mut root := bctx.background()
+	mut cctx, mut cancel := bctx.with_cancel_bounded(mut root, 2, 2)!
+	defer {
+		cancel.close()
+		cctx.destroy()
+	}
+	mut cb_st := CancelCbState{
+		cancel: &cancel
+		hits:   0
+	}
+	mdl := new_model_ref(voidptr(&cb_st), cancel_in_cb)!
+	if _ := sim.advance(mut cctx, 200, 8, mdl) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		assert errors.category_of(err) == .canceled
+		errors.destroy_error(err)
+	}
+	assert cb_st.hits == 1 && sim.now_ns() == 100
+
+	// B6: EngineConfig.validate() rejects unrepresentable max_events with err_invalid_config.
+	if _ := (EngineConfig{
+		seed:              1
+		rng_algorithm:     .pcg32_v1
+		initial_time_ns:   0
+		max_events:        max_int
+		max_payload_bytes: 16
+		tie_break_policy:  .fifo_only
+	}).validate() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// B8: Huge SI time quantities overflowing conversion to seconds return engine error codes.
+	huge_hr := units.new_quantity(1e308, units.unit_hour())!
+	if _ := sim.schedule_after_quantity(huge_hr, 0, 1, 1, empty_p) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut ig_eu := new_integrator(IntegratorConfig{
+		method:         .euler
+		dim:            1
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         1.0
+		max_state_norm: 100.0
+	})!
+	defer { ig_eu.destroy() }
+	y0 := [1.0]
+	mut y1 := [0.0]
+	defer {
+		unsafe {
+			y0.free()
+			y1.free()
+		}
+	}
+	zero_s := units.new_quantity(0.0, units.unit_second())!
+	if _ := ig_eu.step_quantity_into(y0, zero_s, huge_hr, mut y1, decay_deriv, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// B9: Velocity Verlet must not spuriously overflow 0.5*dt*dt (producing Inf*0=NaN) or a0+a1.
+	mut ig_vv_big := new_integrator(IntegratorConfig{
+		method:         .velocity_verlet
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         1e200
+		max_state_norm: 100.0
+	})!
+	defer { ig_vv_big.destroy() }
+	z_st := [0.0, 0.0]
+	mut z_dst := [1.0, 1.0]
+	defer {
+		unsafe {
+			z_st.free()
+			z_dst.free()
+		}
+	}
+	d_big := ig_vv_big.step_hamiltonian_into(z_st, 0.0, 1e200, mut z_dst, zero_accel, unsafe { nil })!
+	assert d_big.next_t == 1e200 && z_dst[0] == 0.0 && z_dst[1] == 0.0
+
+	mut ig_vv_small := new_integrator(IntegratorConfig{
+		method:         .velocity_verlet
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         1.0
+		max_state_norm: 100.0
+	})!
+	defer { ig_vv_small.destroy() }
+	_ = ig_vv_small.step_hamiltonian_into(z_st, 0.0, 1e-308, mut z_dst, huge_const_accel,
+		unsafe { nil })!
+	assert math.is_finite(z_dst[0]) && math.abs(z_dst[1] - 1.0) < 1e-12
+}
+
+fn step_accel_0_then_1e308(t f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = if t == 0.0 { 0.0 } else { 1e308 }
+}
+
+fn subnormal_const_accel(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = math.ldexp(1.0, -1074)
+}
+
+fn unit_const_deriv(_ f64, _ []f64, mut dy []f64, _ voidptr) ! {
+	dy[0] = 1.0
+}
+
+fn test_hardening_r2_verlet_parity_rk4_subnormal_units_neg_and_budget_precedence() ! {
+	// Rev H1 + Adv H1: Velocity Verlet must preserve bit-exact legacy results on normal inputs,
+	// AND handle dt=2, a0=0, a1=1e308 -> v_next=1e308 and dt=1, a0=a1=2^-1074 -> v_next=2^-1074!
+	mut ig_norm := new_integrator(IntegratorConfig{
+		method:         .velocity_verlet
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         0.1
+		max_state_norm: 100.0
+	})!
+	defer { ig_norm.destroy() }
+	st_n := [0.73, -0.41]
+	mut dst_n := [0.0, 0.0]
+	defer {
+		unsafe {
+			st_n.free()
+			dst_n.free()
+		}
+	}
+	dt_n := 0.013
+	_ = ig_norm.step_hamiltonian_into(st_n, 0.0, dt_n, mut dst_n, unit_spring_accel, unsafe { nil })!
+	a0_exp := -st_n[0]
+	q_exp := st_n[0] + dt_n * st_n[1] + (0.5 * dt_n * dt_n) * a0_exp
+	v_exp := st_n[1] + (0.5 * dt_n) * (a0_exp + (-q_exp))
+	assert math.f64_bits(dst_n[0]) == math.f64_bits(q_exp)
+	assert math.f64_bits(dst_n[1]) == math.f64_bits(v_exp)
+
+	// Adv H1 counterexample 1: dt=2, q=v=0, a0=0, a1=1e308 -> v_next=1e308 (must NOT overflow dt*a1!).
+	mut ig_hi := new_integrator(IntegratorConfig{
+		method:         .velocity_verlet
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         10.0
+		max_state_norm: 1.5e308
+	})!
+	defer { ig_hi.destroy() }
+	z2 := [0.0, 0.0]
+	mut d2 := [0.0, 0.0]
+	defer {
+		unsafe {
+			z2.free()
+			d2.free()
+		}
+	}
+	_ = ig_hi.step_hamiltonian_into(z2, 0.0, 2.0, mut d2, step_accel_0_then_1e308, unsafe { nil })!
+	assert d2[0] == 0.0 && d2[1] == 1e308
+
+	// Adv H1 counterexample 2: dt=1, v=0, a0=a1=2^-1074 -> v_next=2^-1074 (must NOT underflow to 0!).
+	_ = ig_hi.step_hamiltonian_into(z2, 0.0, 1.0, mut d2, subnormal_const_accel, unsafe { nil })!
+	assert d2[1] == math.ldexp(1.0, -1074)
+
+	// Adv M2: RK4 constant dy=1 with dt=2^-1074 must preserve representable subnormal increment 2^-1074!
+	mut ig_rk4 := new_integrator(IntegratorConfig{
+		method:         .rk4
+		dim:            1
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         1.0
+		max_state_norm: 100.0
+	})!
+	defer { ig_rk4.destroy() }
+	y0 := [0.0]
+	mut y1 := [99.0]
+	defer {
+		unsafe {
+			y0.free()
+			y1.free()
+		}
+	}
+	dt_min := math.ldexp(1.0, -1074)
+	_ = ig_rk4.step_into(y0, 0.0, dt_min, mut y1, unit_const_deriv, unsafe { nil })!
+	assert y1[0] == dt_min
+
+	// Adv proof: step_quantity_into overflowing t preserves dst atomically.
+	y1[0] = 77.0
+	huge_hr := units.new_quantity(1e308, units.unit_hour())!
+	good_s := units.new_quantity(0.1, units.unit_second())!
+	if _ := ig_rk4.step_quantity_into(y0, huge_hr, good_s, mut y1, unit_const_deriv, unsafe { nil }) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	assert y1[0] == 77.0
+
+	// Adv M4: schedule_after_quantity must reject negative subnormal milliseconds (not underflow to 0!).
+	mut sim := new_simulation(EngineConfig{
+		seed:              17
+		rng_algorithm:     .pcg32_v1
+		initial_time_ns:   0
+		max_events:        8
+		max_payload_bytes: 16
+		tie_break_policy:  .priority_then_fifo
+	})!
+	defer { sim.destroy() }
+	empty_p := []u8{}
+	neg_sub_ms := units.new_quantity(-math.ldexp(1.0, -1074), units.unit_millisecond())!
+	if _ := sim.schedule_after_quantity(neg_sub_ms, 0, 1, 1, empty_p) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_event
+		errors.destroy_error(err)
+	}
+	assert sim.pending_count() == 0
+	// Negative zero is equal to zero delay and rounds to 0 ns; sub-ns rounding: 0.4 ns -> 0, 0.6 ns -> 1.
+	neg_zero_s := units.new_quantity(-0.0, units.unit_second())!
+	h_nz := sim.schedule_after_quantity(neg_zero_s, 0, 1, 1, empty_p)!
+	assert sim.next_event_ns() or { u64(99) } == 0
+	expect_cancel(mut sim, h_nz, true)!
+	sub_ns_lo := units.new_quantity(0.4e-9, units.unit_second())!
+	h_lo := sim.schedule_after_quantity(sub_ns_lo, 0, 1, 1, empty_p)!
+	assert sim.next_event_ns() or { u64(99) } == 0
+	expect_cancel(mut sim, h_lo, true)!
+	sub_ns_hi := units.new_quantity(0.6e-9, units.unit_second())!
+	h_hi := sim.schedule_after_quantity(sub_ns_hi, 0, 1, 1, empty_p)!
+	assert sim.next_event_ns() or { u64(99) } == 1
+	expect_cancel(mut sim, h_hi, true)!
+
+	// Adv M5: Exhausting max_dispatch before a later event past deadline must return hit_event_limit=true,
+	// NOT a spurious err_deadline_exceeded (both advance and advance_traced)!
+	_ = sim.schedule(EventSpec{ time_ns: 10, kind: 1, target_id: 1, payload: empty_p })!
+	_ = sim.schedule(EventSpec{ time_ns: 100, kind: 2, target_id: 2, payload: empty_p })!
+	msrc := sim.clock_monotonic_source()!
+	mut clk_ctx := bctx.background_with_clock(msrc)!
+	defer { clk_ctx.destroy() }
+	mut dl_ctx, mut dl_cancel := bctx.with_deadline_bounded(mut clk_ctx, 50, 4, 4)!
+	defer {
+		dl_cancel.close()
+		dl_ctx.destroy()
+	}
+	mut log := TestDispatchLog{
+		tags: []string{cap: 4}
+	}
+	defer { unsafe { log.tags.free() } }
+	mdl := new_model_ref(voidptr(&log), log_dispatch_cb)!
+	mut tr := simulation.new_trace(simulation.TraceConfig{
+		build_tag:         'des-lim'
+		seed:              17
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       8
+		max_payload_bytes: 16
+		max_tag_bytes:     16
+	})!
+	defer { tr.destroy() }
+	rep := sim.advance_traced(mut dl_ctx, 200, 1, mdl, mut tr)!
+	assert rep.events_dispatched == 1 && rep.final_time_ns == 10 && rep.hit_event_limit
+		&& sim.pending_count() == 1 && tr.len() == 1
+
+	// Adv proof: advance_traced post-callback cancellation stops at event timestamp without advancing to until_ns.
+	mut sim_c := new_simulation(EngineConfig{
+		seed:              18
+		rng_algorithm:     .pcg32_v1
+		initial_time_ns:   0
+		max_events:        4
+		max_payload_bytes: 16
+		tie_break_policy:  .priority_then_fifo
+	})!
+	defer { sim_c.destroy() }
+	_ = sim_c.schedule(EventSpec{ time_ns: 40, kind: 1, target_id: 1, payload: empty_p })!
+	mut root := bctx.background()
+	mut cctx, mut ccan := bctx.with_cancel_bounded(mut root, 2, 2)!
+	defer {
+		ccan.close()
+		cctx.destroy()
+	}
+	mut c_st := CancelCbState{
+		cancel: &ccan
+		hits:   0
+	}
+	cmdl := new_model_ref(voidptr(&c_st), cancel_in_cb)!
+	mut tr_c := simulation.new_trace(simulation.TraceConfig{
+		build_tag:         'des-can'
+		seed:              18
+		rng_algorithm:     .pcg32_v1
+		checksum:          .crc32c
+		max_entries:       8
+		max_payload_bytes: 16
+		max_tag_bytes:     16
+	})!
+	defer { tr_c.destroy() }
+	if _ := sim_c.advance_traced(mut cctx, 200, 4, cmdl, mut tr_c) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_canceled
+		errors.destroy_error(err)
+	}
+	assert c_st.hits == 1 && sim_c.now_ns() == 40 && sim_c.revision().value() == 1
+		&& sim_c.pending_count() == 0 && tr_c.len() == 1
+}
+
+fn accel_pow2_1000(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = math.ldexp(1.0, 1000)
+}
+
+fn accel_pow2_537(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = math.ldexp(1.0, 537)
+}
+
+fn deriv_min_subnormal(_ f64, _ []f64, mut dy []f64, _ voidptr) ! {
+	dy[0] = math.ldexp(1.0, -1074)
+}
+
+fn test_hardening_r3_verlet_and_rk4_subnormal_precision() ! {
+	// Adv R2 M1a: Verlet dt = 3 * 2^-1074, a0 = a1 = 2^1000 -> v_next = 3 * 2^-74 (no 33% half_dt rounding loss!).
+	mut ig_vv := new_integrator(IntegratorConfig{
+		method:         .velocity_verlet
+		dim:            2
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         1.0
+		max_state_norm: 100.0
+	})!
+	defer { ig_vv.destroy() }
+	z2 := [0.0, 0.0]
+	mut d2 := [0.0, 0.0]
+	defer {
+		unsafe {
+			z2.free()
+			d2.free()
+		}
+	}
+	dt_sub3 := 3.0 * math.ldexp(1.0, -1074)
+	_ = ig_vv.step_hamiltonian_into(z2, 0.0, dt_sub3, mut d2, accel_pow2_1000, unsafe { nil })!
+	exp_v := 3.0 * math.ldexp(1.0, -74)
+	assert math.abs(d2[1] - exp_v) <= exp_v * 1e-15
+
+	// Adv R2 M1b: Verlet dt = 1.25 * 2^-537, a0 = 2^537 -> q_next = 0.78125 * 2^-537 (no 28% half_dt2 rounding loss!).
+	dt_mid := 1.25 * math.ldexp(1.0, -537)
+	_ = ig_vv.step_hamiltonian_into(z2, 0.0, dt_mid, mut d2, accel_pow2_537, unsafe { nil })!
+	exp_q := 0.78125 * math.ldexp(1.0, -537)
+	assert math.abs(d2[0] - exp_q) <= exp_q * 1e-15
+
+	// Adv R2 M2: RK4 dt = 1.0, constant dy = 2^-1074 -> y_next = 2^-1074 (not rounded to 0!).
+	mut ig_rk4 := new_integrator(IntegratorConfig{
+		method:         .rk4
+		dim:            1
+		nan_policy:     .reject
+		alias_policy:   .forbid_overlap
+		max_dt:         2.0
+		max_state_norm: 100.0
+	})!
+	defer { ig_rk4.destroy() }
+	y0 := [0.0]
+	mut y1 := [0.0]
+	defer {
+		unsafe {
+			y0.free()
+			y1.free()
+		}
+	}
+	_ = ig_rk4.step_into(y0, 0.0, 1.0, mut y1, deriv_min_subnormal, unsafe { nil })!
+	assert y1[0] == math.ldexp(1.0, -1074)
+
+	// Rev R2 L1: Verlet position term preserves -0.0 sign on normal finite half_dt2.
+	neg_z := [-0.0, -0.0]
+	defer { unsafe { neg_z.free() } }
+	_ = ig_vv.step_hamiltonian_into(neg_z, 0.0, 0.01, mut d2, neg_zero_accel, unsafe { nil })!
+	assert math.f64_bits(d2[0]) == math.f64_bits(-0.0)
+
+	// Adv R3 M2: RK4 with non-constant derivative dy(t) = 0.125 + 0.5*(t/dt)^2, dt = 2*2^-1074
+	// must NOT lose small subnormal intermediate products before summing (exact increment 7s/12 -> s).
+	dt_2s := 2.0 * math.ldexp(1.0, -1074)
+	_ = ig_rk4.step_into(y0, 0.0, dt_2s, mut y1, mixed_subnormal_deriv, voidptr(&dt_2s))!
+	assert y1[0] == math.ldexp(1.0, -1074)
+}
+
+fn mixed_subnormal_deriv(t f64, _ []f64, mut dy []f64, user_data voidptr) ! {
+	dt := unsafe { *(&f64(user_data)) }
+	u := t / dt
+	dy[0] = 0.125 + 0.5 * u * u
+}
+
+fn neg_zero_accel(_ f64, _ []f64, mut a []f64, _ voidptr) ! {
+	a[0] = -0.0
+}

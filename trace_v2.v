@@ -403,6 +403,9 @@ fn parse_v2_index_from_payload(payload []u8, limits TraceDecodeLimits) !TraceV2I
 	if dir_off_u64 > u64(payload.len) {
 		return errors.new_literal(err_invalid_trace, .corrupt, 'truncated trace v2 metadata')
 	}
+	if !is_valid_utf8_bytes(payload[tag_off..tag_off + tag_len]) {
+		return errors.new_literal(err_invalid_trace, .corrupt, 'invalid UTF-8 trace v2 build_tag')
+	}
 	meta_off := int(meta_off_u64)
 	dir_off := int(dir_off_u64)
 	entry_cnt_u32 := trace_read_u32_le(payload, meta_off)
@@ -637,8 +640,11 @@ fn decode_trace_v2_payload(payload []u8, limits TraceDecodeLimits) !Trace {
 	unsafe {
 		tag_buf[idx.tag_len] = 0
 	}
+	tid := next_trace_id() or {
+		unsafe { free(tag_buf) }
+		return err
+	}
 	entries := []StoredTraceEntry{cap: limits.max_entries}
-	tid := make_trace_id(entries.data, idx.seed_val, limits.max_entries)
 	mut out := unsafe { &Trace(vcalloc(int(sizeof(Trace)))) }
 	if out == unsafe { nil } {
 		unsafe {
