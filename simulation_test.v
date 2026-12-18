@@ -3309,3 +3309,77 @@ fn test_hardening_r3_concurrent_trace_id_uniqueness() {
 		}
 	}
 }
+
+struct SimulationTsanArg {
+mut:
+	worker_id int
+	digest0   u8
+	ok        bool
+}
+
+fn simulation_tsan_worker(raw voidptr) bool {
+	mut arg := unsafe { &SimulationTsanArg(raw) }
+	empty_p := []u8{}
+	for iter := 0; iter < 8; iter++ {
+		mut tr := simulation.new_trace(simulation.TraceConfig{
+			build_tag:         'tsan-build'
+			seed:              u64(100 + arg.worker_id)
+			rng_algorithm:     .pcg32_v1
+			checksum:          .crc32c
+			max_entries:       16
+			max_payload_bytes: 32
+			max_tag_bytes:     32
+		}) or {
+			errors.destroy_error(err)
+			return false
+		}
+		for k := 0; k < 8; k++ {
+			_ = tr.record(u64((k + 1) * 100), .event_dispatch, u32(k + 1), u32(k), empty_p) or {
+				tr.destroy()
+				errors.destroy_error(err)
+				return false
+			}
+		}
+		dig := tr.digest() or {
+			tr.destroy()
+			errors.destroy_error(err)
+			return false
+		}
+		tr.destroy()
+		if iter == 0 {
+			arg.digest0 = dig[0]
+		} else if dig[0] != arg.digest0 {
+			return false
+		}
+	}
+	arg.ok = true
+	return true
+}
+
+fn test_concurrent_independent_traces_tsan() {
+	worker_count := 4
+	mut args := []SimulationTsanArg{len: worker_count, cap: worker_count}
+	defer {
+		unsafe { args.free() }
+	}
+	for i := 0; i < worker_count; i++ {
+		args[i] = SimulationTsanArg{
+			worker_id: i
+		}
+	}
+	mut threads := []thread bool{cap: worker_count}
+	for i := 0; i < worker_count; i++ {
+		threads << spawn simulation_tsan_worker(voidptr(unsafe { &args[i] }))
+	}
+	mut results := threads.wait()
+	defer {
+		unsafe {
+			threads.free()
+			results.free()
+		}
+	}
+	assert results.len == worker_count
+	for i := 0; i < worker_count; i++ {
+		assert results[i] && args[i].ok
+	}
+}
