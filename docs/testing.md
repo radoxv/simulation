@@ -27,3 +27,8 @@ static analysis, and DRIFT contract verification.
 - Never weaken assertions, drop failing seeds, or compute expected values with
   the same internal helper as the SUT (see `docs/laws.md` for independent
   oracles).
+
+## ThreadSanitizer (`make tsan` / `make check-ci`)
+
+- `make tsan` compiles and executes `simulation_test.v engine/engine_test.v robotics_sim/robotics_sim_test.v` under `-gc none -cc gcc -fsanitize=thread` (with `setarch "$(uname -m)" -R` and `TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`) exercising concurrent `spawn` workers with `0` data races.
+- `make check-ci` runs `make check` followed by `make tsan` (matching Linux CI `run_tsan: true`).
