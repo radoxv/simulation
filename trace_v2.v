@@ -217,6 +217,9 @@ fn (t &Trace) compute_v2_layout(opts TraceV2Options) !TraceV2Layout {
 	if inner_u64 > u64(max_int - codec.frame_header_bytes - codec.frame_checksum_bytes) {
 		return errors.new_literal(err_overflow, .invalid_input, 'trace v2 encoded size exceeds max_int')
 	}
+	if inner_u64 > u64(max_u32) {
+		return errors.new_literal(err_overflow, .invalid_input, 'trace v2 frame payload exceeds u32')
+	}
 	return TraceV2Layout{
 		cp_count:   cp_count
 		stream_len: int(stream_u64)
@@ -231,18 +234,6 @@ pub fn (t &Trace) encoded_v2_size_bytes(opts TraceV2Options) !int {
 }
 
 fn (t &Trace) write_inner_v2_into(mut inner []u8, opts TraceV2Options, layout TraceV2Layout, limits codec.Limits) ! {
-	mut cp_offsets := if layout.cp_count > 0 { []u64{len: layout.cp_count} } else { []u64{} }
-	mut cp_times := if layout.cp_count > 0 { []u64{len: layout.cp_count} } else { []u64{} }
-	defer {
-		unsafe {
-			if cp_offsets.cap > 0 {
-				cp_offsets.free()
-			}
-			if cp_times.cap > 0 {
-				cp_times.free()
-			}
-		}
-	}
 	mut w := codec.new_writer_into(mut inner, .little, limits)!
 	w.write_u8(trace_magic[0])!
 	w.write_u8(trace_magic[1])!
@@ -274,8 +265,9 @@ fn (t &Trace) write_inner_v2_into(mut inner []u8, opts TraceV2Options, layout Tr
 		is_cp := (i % opts.checkpoint_interval) == 0
 		if is_cp {
 			k := i / opts.checkpoint_interval
-			cp_offsets[k] = u64(w.written_len() - stream_start)
-			cp_times[k] = e.time_ns
+			off := dir_start + k * trace_v2_checkpoint_record_bytes
+			encode_u64_le_buf(mut inner, off, u64(w.written_len() - stream_start))
+			encode_u64_le_buf(mut inner, off + 8, e.time_ns)
 			prev_time = e.time_ns
 			prev_actor = 0
 			prev_code = 0
@@ -317,27 +309,6 @@ fn (t &Trace) write_inner_v2_into(mut inner []u8, opts TraceV2Options, layout Tr
 	if w.written_len() - stream_start != layout.stream_len || w.written_len() != layout.inner_len {
 		return errors.new_literal(err_invalid_trace, .corrupt, 'trace v2 encoded layout mismatch')
 	}
-	for k in 0 .. layout.cp_count {
-		off := dir_start + k * trace_v2_checkpoint_record_bytes
-		bo := cp_offsets[k]
-		ct := cp_times[k]
-		inner[off] = u8(bo & 0xff)
-		inner[off + 1] = u8((bo >> 8) & 0xff)
-		inner[off + 2] = u8((bo >> 16) & 0xff)
-		inner[off + 3] = u8((bo >> 24) & 0xff)
-		inner[off + 4] = u8((bo >> 32) & 0xff)
-		inner[off + 5] = u8((bo >> 40) & 0xff)
-		inner[off + 6] = u8((bo >> 48) & 0xff)
-		inner[off + 7] = u8((bo >> 56) & 0xff)
-		inner[off + 8] = u8(ct & 0xff)
-		inner[off + 9] = u8((ct >> 8) & 0xff)
-		inner[off + 10] = u8((ct >> 16) & 0xff)
-		inner[off + 11] = u8((ct >> 24) & 0xff)
-		inner[off + 12] = u8((ct >> 32) & 0xff)
-		inner[off + 13] = u8((ct >> 40) & 0xff)
-		inner[off + 14] = u8((ct >> 48) & 0xff)
-		inner[off + 15] = u8((ct >> 56) & 0xff)
-	}
 }
 
 // encode_v2_into serializes t into caller-provided dst using version-2 delta encoding with
@@ -355,14 +326,9 @@ pub fn (t &Trace) encode_v2_into(mut dst []u8, opts TraceV2Options) !int {
 		max_elements:      t.entries.len + 1
 		max_string_bytes:  u64(t.build_tag_owned.len + 1)
 	}
-	mut inner := []u8{len: layout.inner_len}
-	defer {
-		unsafe {
-			inner.free()
-		}
-	}
+	mut inner := unsafe { dst[codec.frame_header_bytes..codec.frame_header_bytes + layout.inner_len] }
 	t.write_inner_v2_into(mut inner, opts, layout, limits)!
-	return codec.encode_frame_into(mut dst, inner, .crc32c, limits)
+	return finish_trace_frame(mut dst, layout.inner_len)
 }
 
 fn parse_v2_index_from_payload(payload []u8, limits TraceDecodeLimits) !TraceV2Index {
