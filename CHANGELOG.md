@@ -4,6 +4,8 @@ All notable changes to `radoxv/simulation` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.2
+
 - Adopt vlint 0.5.4 and DRIFT 0.19.0, and remove temporary heap buffers from trace encoding, receipt encoding, and disk-read fault metadata.
 
 
