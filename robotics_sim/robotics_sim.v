@@ -863,17 +863,17 @@ fn decode_sensor_noise(v u8) !SensorNoiseKind {
 	}
 }
 
+// Magic, version, string lengths, digests, seed, RNG, dt, steps, status, safety and gap fields.
+const receipt_fixed_payload_bytes = 4 + 2 + 5 * 4 + 5 * 32 + 8 + 1 + 8 + 4 + 1 + 1 + 2 * (3 + 8 + 4)
+const receipt_max_payload_bytes = receipt_fixed_payload_bytes + 5 * 256 + 2 * 512
+
 fn (r &Receipt) payload_size() !int {
 	if !r.initialized {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized receipt')
 	}
-	// magic(4) + version(2) + 5 strings(4+len) + 5 digests(32*5) + seed(8) + rng(1) + dt(8)
-	// + steps(4) + status(1) + safety(1) + 2 gaps(3*1 + 8 + 4 + len)
-	mut size := 4 + 2 + (5 * 4) + r.scen_id.len + r.mdl_name.len + r.mdl_ver.len + r.prov_name.len +
-		r.prov_ver.len + (5 * 32) + 8 + 1 + 8 + 4 + 1 + 1
-	size += 3 + 8 + 4 + r.scen_gap.known_unmodeled_effects.len
-	size += 3 + 8 + 4 + r.prov_gap.known_unmodeled_effects.len
-	return size
+	return receipt_fixed_payload_bytes + r.scen_id.len + r.mdl_name.len + r.mdl_ver.len +
+		r.prov_name.len + r.prov_ver.len + r.scen_gap.known_unmodeled_effects.len +
+		r.prov_gap.known_unmodeled_effects.len
 }
 
 // verify recomputes r's canonical SHA-256 receipt_digest and verifies status == .succeeded,
@@ -969,12 +969,9 @@ pub fn (r &Receipt) encode_into(mut dst []u8, checksum codec.ChecksumPolicy) !in
 	if dst.len < total {
 		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for encoded receipt')
 	}
-	mut payload := []u8{len: inner_len, cap: inner_len}
-	defer {
-		unsafe {
-			payload.free()
-		}
-	}
+	// verify bounds all seven strings; the writer only borrows this stack buffer.
+	mut scratch := [receipt_max_payload_bytes]u8{}
+	mut payload := unsafe { voidptr(scratch).vbytes(inner_len) }
 	r.write_inner_into(mut payload, receipt_codec_limits(u64(inner_len)))!
 	return codec.encode_frame_into(mut dst, payload, checksum, receipt_codec_limits(u64(total)))!
 }

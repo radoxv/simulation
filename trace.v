@@ -362,6 +362,9 @@ fn (t &Trace) inner_size_bytes() !int {
 	if total > u64(max_int - codec.frame_header_bytes - codec.frame_checksum_bytes) {
 		return errors.new_literal(err_overflow, .invalid_input, 'trace encoded size exceeds max_int')
 	}
+	if total > u64(max_u32) {
+		return errors.new_literal(err_overflow, .invalid_input, 'trace frame payload exceeds u32')
+	}
 	return int(total)
 }
 
@@ -432,14 +435,31 @@ pub fn (t &Trace) encode_into(mut dst []u8) !int {
 		max_elements:      t.entries.len + 1
 		max_string_bytes:  u64(t.build_tag_owned.len + 1)
 	}
-	mut inner := []u8{len: inner_len}
-	defer {
-		unsafe {
-			inner.free()
-		}
-	}
+	// Trace owns exact-sized copies of entry payloads, so a destination large
+	// enough for the whole frame cannot be backed by a borrowed entry payload.
+	mut inner := unsafe { dst[codec.frame_header_bytes..codec.frame_header_bytes + inner_len] }
 	t.write_inner_into(mut inner, limits)!
-	return codec.encode_frame_into(mut dst, inner, .crc32c, limits)
+	return finish_trace_frame(mut dst, inner_len)
+}
+
+// codec.encode_frame_into rejects overlap; our payload is already in place.
+fn finish_trace_frame(mut dst []u8, inner_len int) int {
+	for i, b in codec.frame_magic {
+		dst[i] = b
+	}
+	dst[4] = 1
+	dst[5] = 1
+	dst[6] = 0
+	dst[7] = 0
+	for i in 0 .. 4 {
+		dst[8 + i] = u8(u32(inner_len) >> (8 * i))
+	}
+	end := codec.frame_header_bytes + inner_len
+	crc := bits.crc32c(unsafe { dst[..end] })
+	for i in 0 .. 4 {
+		dst[end + i] = u8(crc >> (8 * i))
+	}
+	return end + codec.frame_checksum_bytes
 }
 
 fn decode_trace_entries(mut out Trace, mut r codec.Reader, entry_count u32, limits TraceDecodeLimits) ! {

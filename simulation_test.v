@@ -1688,6 +1688,43 @@ fn write_u64_le_test(mut buf []u8, off int, v u64) {
 	buf[off + 7] = u8((v >> 56) & 0xff)
 }
 
+fn test_trace_encoders_preserve_bytes_outside_the_frame() ! {
+	mut tr := make_test_trace(77, 'frame-boundary', 4, 64)
+	defer { tr.destroy() }
+	payload := [u8(1), 2, 3]
+	defer { unsafe { payload.free() } }
+	tr.record(3, .event_dispatch, 4, 5, payload)!
+	tr.record(7, .state_digest, 8, 9, payload)!
+	opts := simulation.TraceV2Options{ checkpoint_interval: 1 }
+	for v2 in [false, true]! {
+		need := if v2 { tr.encoded_v2_size_bytes(opts)! } else { tr.encoded_size_bytes()! }
+		mut buf := []u8{len: need + 3, init: u8(0xa5)}
+		defer { unsafe { buf.free() } }
+		mut short := unsafe { buf[..need - 1] }
+		if v2 {
+			if _ := tr.encode_v2_into(mut short, opts) {
+				assert false
+			} else {
+				assert errors.code_of(err) == simulation.err_buffer_too_small
+				errors.destroy_error(err)
+			}
+		} else {
+			if _ := tr.encode_into(mut short) {
+				assert false
+			} else {
+				assert errors.code_of(err) == simulation.err_buffer_too_small
+				errors.destroy_error(err)
+			}
+		}
+		for b in buf {
+			assert b == 0xa5
+		}
+		written := if v2 { tr.encode_v2_into(mut buf, opts)! } else { tr.encode_into(mut buf)! }
+		assert written == need
+		assert buf[need] == 0xa5 && buf[need + 1] == 0xa5 && buf[need + 2] == 0xa5
+	}
+}
+
 fn test_trace_v2_options_empty_extremes_and_roundtrip() {
 	// Zero/invalid TraceV2Options fail closed.
 	mut tr := make_test_trace(77, 'v2-extremes', 32, 64)

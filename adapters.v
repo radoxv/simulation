@@ -1008,12 +1008,9 @@ pub fn (mut d SimDisk) read_sector_into(sector u32, now_ns u64, mut dst []u8, mu
 			faults.rollback_tx()
 			return err
 		}
-		mut fmeta := []u8{len: 8}
-		defer {
-			unsafe {
-				fmeta.free()
-			}
-		}
+		mut sector_bytes := [8]u8{}
+		// Trace.record copies the borrowed metadata before returning.
+		mut fmeta := unsafe { (&sector_bytes[0]).vbytes(sector_bytes.len) }
 		encode_u64_le_buf(mut fmeta, 0, u64(sector))
 		_ = trace.record(now_ns, .fault_triggered, decision.rule_id, u32(decision.kind),
 			fmeta) or {
